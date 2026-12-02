@@ -139,6 +139,8 @@ case $package in
         [ -s /var/lib/dpkg/info/ely-tea-party.md5sums ] || fail "missing DEB file checksums"
         dpkg --verify ely-tea-party > "$work/verify"
         [ ! -s "$work/verify" ] || fail "DEB file verification failed"
+        update-alternatives --list x-terminal-emulator | grep -qx /usr/bin/ely-tea-party \
+            || fail "no x-terminal-emulator alternative"
         ;;
     *.rpm) rpm -V ely-tea-party ;;
 esac
@@ -157,6 +159,12 @@ esac
 [ ! -e /usr/bin/ely-tea-party ] || fail "executable remains after removal"
 [ ! -e "/usr/share/applications/$app_id.desktop" ] || fail "desktop entry remains after removal"
 [ ! -e "/usr/share/icons/hicolor/scalable/apps/$app_id.svg" ] || fail "icon remains after removal"
+case $package in
+    *.deb)
+        ! update-alternatives --list x-terminal-emulator 2>/dev/null | grep -qx /usr/bin/ely-tea-party \
+            || fail "x-terminal-emulator alternative remains after removal"
+        ;;
+esac
 sha256sum -c "$work/settings.sha256"
 echo "PASSED: metadata, payload, dependencies, install, same-version reinstall, removal and settings preservation"
 case $package in

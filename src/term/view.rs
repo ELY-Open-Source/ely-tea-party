@@ -32,7 +32,7 @@ use super::{
     frame::frame,
     graphics::{Pictures, runs},
     ink::Ink,
-    input::{self, Clear, Find, Held, NextPrompt, PreviousPrompt, Went},
+    input::{self, Clear, Find, Held, NextPrompt, PreviousPrompt, ResetModes, Went},
     marks::Mark,
     menu::FileMenu,
     mouse::MouseMode,
@@ -58,7 +58,7 @@ const REPLY: Duration = Duration::from_millis(500);
 pub enum TerminalEvent {
     Title(String),
     Speed(crate::agents::speed::Speed),
-    Folder(PathBuf),
+    Folder(PathBuf, Option<String>),
     Bell,
     /// The state its row shows changed, to this one.
     Shows(Option<State>),
@@ -397,9 +397,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| view.select_all(cx)))
             .on_action(cx.listener(|view, _: &Find, window, cx| view.find(window, cx)))
             .on_action(cx.listener(|view, _: &Clear, _, cx| view.clear(cx)))
-            .on_action(
-                cx.listener(|view, _: &PreviousPrompt, _, cx| view.scroll_to_prompt(true, cx)),
-            )
+            .on_action(cx.listener(|view, _: &ResetModes, _, cx| view.reset_modes(cx)))
+            .on_action(cx.listener(|v, _: &PreviousPrompt, _, cx| v.scroll_to_prompt(true, cx)))
             .on_action(cx.listener(|view, _: &NextPrompt, _, cx| view.scroll_to_prompt(false, cx)))
             .on_any_mouse_down(cx.listener(Self::pressed_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -412,7 +411,7 @@ impl Render for TerminalView {
                 view.pointer.hover = hovered.then(|| window.mouse_position());
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(Self::wheel))
+            .on_scroll(cx.listener(Self::wheel))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| view.drop_paths(paths, cx)))
             .on_drop(
                 cx.listener(|view, drag: &crate::files::FileDrag, _, cx| view.dragged(drag, cx)),

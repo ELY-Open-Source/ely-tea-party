@@ -30,11 +30,16 @@ pub(crate) struct Modes {
 }
 
 impl Modes {
-    /// Feeds `bytes`, sending each mode they changed.
-    pub fn report(&mut self, bytes: &[u8], pid: u32, events: &UnboundedSender<PtyEvent>) {
+    /// Whether no sequence is under way.
+    pub(crate) fn ground(&self) -> bool {
+        self.state == Csi::Ground
+    }
+
+    /// Scans `read` and reports each change.
+    pub(super) fn scan(&mut self, read: &[u8], events: &UnboundedSender<PtyEvent>, pid: u32) {
         #[cfg(windows)]
         let win32 = self.win32;
-        if let Some(mode) = self.feed(bytes) {
+        if let Some(mode) = self.feed(read) {
             log::info!("pty {pid}: mouse {mode:?}");
             if events.unbounded_send(PtyEvent::Mouse(mode)).is_err() {
                 log::debug!("pty {pid}: a mouse mode after its session closed");

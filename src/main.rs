@@ -53,9 +53,12 @@ fn run(dropped: &mut Vec<String>, cx: &mut App) -> anyhow::Result<()> {
     if let Err(error) = ely_tea_party::defterm::listen(cx) {
         log::error!("{error:#}");
     }
-    let restore = match asked.folder.is_some() || asked.command.is_some() {
-        true => app::Restore::Behind,
-        false => app::Restore::First,
+    let restore = if asked.title.is_some() {
+        app::Restore::Off
+    } else if asked.folder.is_some() || asked.command.is_some() {
+        app::Restore::Behind
+    } else {
+        app::Restore::First
     };
     let settings = SettingsStore::get(cx);
     let (launch, program) = if let Some((shell, args)) = asked.command {
@@ -89,7 +92,12 @@ fn run(dropped: &mut Vec<String>, cx: &mut App) -> anyhow::Result<()> {
         };
         (launch, program)
     };
-    app::open(launch, program, restore, cx)?;
+    let main = app::open(launch, program, restore, cx)?;
+    if let Some(title) = asked.title {
+        main.update(cx, |workspace, window, cx| {
+            workspace.name_shown(title, window, cx)
+        })?;
+    }
     cx.activate(true);
     Ok(())
 }
@@ -173,8 +181,11 @@ fn main() {
             dropped.push(url);
         }
         if let Err(error) = run(&mut dropped, cx) {
-            log::error!("{error:#}");
-            std::process::exit(1);
+            if let Err(shown) = app::refused(&error, cx) {
+                log::error!("app: the refusal shows no dialog: {shown:#}");
+                std::process::exit(1);
+            }
+            return;
         }
         handoff::listen(sender);
         cx.spawn(async move |cx| {

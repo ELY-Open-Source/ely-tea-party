@@ -8,8 +8,7 @@ use futures::channel::mpsc::UnboundedSender;
 use polling::{Event, PollMode, Poller};
 
 use super::{
-    clipboard,
-    marks::{self, Mark},
+    clipboard, marks,
     notify::{self, Kitty},
     prompts::{self, Prompts},
     pty::PtyEvent,
@@ -28,7 +27,7 @@ pub(super) const TURN: usize = u16::MAX as usize;
 pub(crate) struct Tapped<P> {
     /// The master's copy, naming the foreground group; drops before `inner`.
     #[cfg(unix)]
-    master: Option<std::fs::File>,
+    master: Option<(std::fs::File, bool)>,
     pub inner: P,
     scanner: Osc,
     modes: Modes,
@@ -38,19 +37,22 @@ pub(crate) struct Tapped<P> {
     speed: super::speed::Scanner,
     events: UnboundedSender<PtyEvent>,
     pid: u32,
+    /// A reset the view asked for, which the next read in ground carries.
+    wake: Arc<Wake>,
+    /// What the parser holds that the scanners do not, which a reset would split.
+    edge: Edge,
+    /// A reset went to the parser, which the next read reports.
+    landed: bool,
     last: Option<PathBuf>,
-    /// The session's own shell names its prompts.
-    named: bool,
-    /// The poller alacritty's event loop waits on.
-    #[cfg(windows)]
-    poller: Option<Arc<Poller>>,
+    /// What the session's shell is known to do.
+    shell: Shell,
     /// Bytes since the pty ran dry or the loop woke.
     #[cfg(windows)]
     unwoken: usize,
 }
 
 impl<P> Tapped<P> {
-    pub fn new(inner: P, events: UnboundedSender<PtyEvent>, pid: u32) -> Self {
+    pub fn new(inner: P, events: UnboundedSender<PtyEvent>, pid: u32, wake: Arc<Wake>) -> Self {
         Self {
             inner,
             scanner: Osc::default(),
@@ -61,10 +63,11 @@ impl<P> Tapped<P> {
             speed: super::speed::Scanner::default(),
             events,
             pid,
+            wake,
+            edge: Edge::default(),
+            landed: false,
             last: None,
-            named: false,
-            #[cfg(windows)]
-            poller: None,
+            shell: Shell::default(),
             #[cfg(windows)]
             unwoken: 0,
             #[cfg(unix)]
@@ -74,8 +77,14 @@ impl<P> Tapped<P> {
 
     /// Names, by `master`, the process group each report comes from.
     #[cfg(unix)]
-    pub fn holding(mut self, master: std::fs::File) -> Self {
-        self.master = Some(master);
+    pub fn holding(mut self, master: std::fs::File, login: bool) -> Self {
+        self.master = Some((master, login));
+        self
+    }
+
+    /// Marks that the session started an interactive shell, whose command ends reset.
+    pub fn started(mut self, shell: bool) -> Self {
+        self.shell.started = shell;
         self
     }
 }
@@ -91,8 +100,9 @@ impl<P: EventedReadWrite> io::Read for Tapped<P> {
             if take == 0 {
                 return Ok(0);
             }
-            let (count, dry) = self.fill(&mut buf[..take])?;
+            let (count, dry) = self.fill_resetting(buf, take)?;
             let passed = self.pass(buf, count);
+            self.settle(&buf[..passed]);
             #[cfg(windows)]
             self.keep_waking(passed, dry);
             // Zero would end alacritty's turn while bytes wait.
@@ -123,16 +133,19 @@ impl<P: EventedReadWrite> Tapped<P> {
     fn pass(&mut self, buf: &mut [u8], count: usize) -> usize {
         let read = &buf[..count];
         let (events, pid, last) = (&self.events, self.pid, &mut self.last);
-        let (kitty, titles, named) = (&mut self.kitty, &mut self.titles, &mut self.named);
+        let (kitty, titles, shell) = (&mut self.kitty, &mut self.titles, &mut self.shell);
+        let rewriter = &mut self.prompts;
         #[cfg(unix)]
-        let (holder, prompts) = (
+        let (holder, prompts, own) = (
             || holder(self.master.as_ref(), pid),
             |group: Option<i32>, click| group.is_some_and(|group| prompts(group, click, pid)),
+            |_| foreground(self.master.as_ref(), pid).is_some_and(|group| leads(group, pid)),
         );
         #[cfg(windows)]
-        let (holder, prompts) = (
+        let (holder, prompts, own) = (
             || None,
             |group: Option<i32>, _| group.is_none() && nested(pid),
+            |ours| if ours { idle(pid) } else { nested(pid) },
         );
         self.scanner.feed(read, &mut |found| {
             report(
@@ -140,22 +153,25 @@ impl<P: EventedReadWrite> Tapped<P> {
                 events,
                 pid,
                 last,
-                (kitty, titles, named),
-                &holder,
-                &prompts,
+                (kitty, titles, shell, rewriter),
+                (&holder, &prompts, &own),
             )
         });
         self.speed.send(read, events);
-        self.modes.report(read, pid, events);
         let out = self.prompts.pass(&buf[..count]);
-        buf[..out.len()].copy_from_slice(out);
-        out.len()
+        let passed = out.len();
+        buf[..passed].copy_from_slice(out);
+        // The mouse modes follow what the parser meets, the resets written in too.
+        self.modes.scan(&buf[..passed], events, pid);
+        if std::mem::take(&mut self.prompts.resets) > 0 {
+            log::info!("pty {pid}: the shell's prompt after a command resets input modes");
+        }
+        passed
     }
 
     /// Wakes alacritty's loop when bytes wait unread (alacritty#8147).
     #[cfg(windows)]
     fn keep_waking(&mut self, passed: usize, dry: bool) {
-        use polling::os::iocp::{CompletionPacket, PollerIocpExt};
         if dry {
             self.unwoken = 0;
             return;
@@ -165,20 +181,11 @@ impl<P: EventedReadWrite> Tapped<P> {
             return;
         }
         self.unwoken = 0;
-        let Some(poller) = &self.poller else {
-            log::error!("pty {}: read before the event loop registered it", self.pid);
-            return;
-        };
-        let packet = CompletionPacket::new(Event::readable(
-            alacritty_terminal::tty::PTY_READ_WRITE_TOKEN,
-        ));
-        match poller.post(packet) {
-            Ok(()) => log::debug!(
-                "pty {}: a turn's bytes read, more may wait; woke the loop",
-                self.pid
-            ),
-            Err(error) => log::error!("pty {}: cannot wake the event loop: {error}", self.pid),
-        }
+        log::debug!(
+            "pty {}: a turn's bytes read, more may wait; waking the loop",
+            self.pid
+        );
+        self.wake.ring(self.pid);
     }
 }
 
@@ -188,9 +195,8 @@ fn report(
     events: &UnboundedSender<PtyEvent>,
     pid: u32,
     last: &mut Option<PathBuf>,
-    (kitty, titles, named): (&mut Kitty, &mut Titles, &mut bool),
-    holder: &dyn Fn() -> Option<i32>,
-    prompts: &dyn Fn(Option<i32>, marks::Click) -> bool,
+    (kitty, titles, shell, rewriter): (&mut Kitty, &mut Titles, &mut Shell, &mut Prompts),
+    (holder, prompts, own): Reads,
 ) {
     let event = match found {
         Found::Reset => {
@@ -212,15 +218,11 @@ fn report(
         },
         Found::Osc(body, length) => {
             if let Some(mark) = body.strip_prefix(b"133;").and_then(marks::read) {
-                let holder = match mark {
-                    Mark::Prompt(_) if body.strip_prefix(b"133;").is_some_and(marks::named) => {
-                        // A nested shell's name stays its own.
-                        *named |= holder().is_some_and(|group| u32::try_from(group) == Ok(pid));
-                        Holder::Shell
-                    }
-                    Mark::Prompt(click) => prompter(click, holder(), pid, *named, prompts),
-                    _ => Holder::Unknown,
-                };
+                let (holder, ends) = held(mark, body, pid, shell, (holder, prompts, own));
+                // The rewriter takes a verdict for each D whose body the scanner kept.
+                if let Some(ends) = ends {
+                    rewriter.heard(ends);
+                }
                 log::debug!("pty {pid}: {mark:?} held by {holder:?}");
                 PtyEvent::Mark(mark, holder)
             } else if let Some(status) = body
@@ -239,14 +241,8 @@ fn report(
                 let group = holder();
                 log::debug!("pty {pid}: {ask:?} from group {group:?}");
                 PtyEvent::Ask(ask, group)
-            } else if let Some(folder) = reported(body) {
-                if last.as_ref() == Some(&folder) {
-                    log::debug!("pty {pid}: folder {} again", folder.display());
-                } else {
-                    log::info!("pty {pid}: folder {}", folder.display());
-                    *last = Some(folder.clone());
-                }
-                PtyEvent::Folder(folder)
+            } else if let Some(event) = folder::event(body, last, pid) {
+                event
             } else if let Some(rest) = body
                 .strip_prefix(b"0;")
                 .or_else(|| body.strip_prefix(b"2;"))
@@ -273,25 +269,27 @@ impl<P: EventedReadWrite> EventedReadWrite for Tapped<P> {
         mode: PollMode,
     ) -> io::Result<()> {
         #[cfg(windows)]
-        {
-            self.poller = Some(poll.clone());
+        self.wake.keep(Some(poll.clone()));
+        #[cfg(unix)]
+        unsafe {
+            poll.add_with_mode(self.wake.ear(), Event::readable(event.key), PollMode::Level)?;
         }
         unsafe { self.inner.register(poll, event, mode) }
     }
 
     fn reregister(&mut self, poll: &Arc<Poller>, event: Event, mode: PollMode) -> io::Result<()> {
         #[cfg(windows)]
-        {
-            self.poller = Some(poll.clone());
-        }
+        self.wake.keep(Some(poll.clone()));
+        #[cfg(unix)]
+        poll.modify_with_mode(self.wake.ear(), Event::readable(event.key), PollMode::Level)?;
         self.inner.reregister(poll, event, mode)
     }
 
     fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
         #[cfg(windows)]
-        {
-            self.poller = None;
-        }
+        self.wake.keep(None);
+        #[cfg(unix)]
+        poll.delete(self.wake.ear())?;
         self.inner.deregister(poll)
     }
 
@@ -349,6 +347,11 @@ pub(crate) struct Osc {
 }
 
 impl Osc {
+    /// Whether no sequence is under way.
+    pub(crate) fn ground(&self) -> bool {
+        self.state == State::Ground
+    }
+
     pub fn feed(&mut self, bytes: &[u8], found: &mut impl FnMut(Found)) {
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -476,11 +479,14 @@ mod holder;
 mod modes;
 #[cfg(test)]
 mod tests;
+mod wake;
 
-use folder::reported;
-#[cfg(windows)]
-use holder::nested;
-use holder::prompter;
+use holder::{Reads, Shell, held};
 #[cfg(unix)]
-use holder::{holder, prompts};
+use holder::{foreground, holder, leads, prompts};
+#[cfg(windows)]
+use holder::{idle, nested};
 pub(crate) use modes::Modes;
+use wake::Edge;
+pub(crate) use wake::RESET;
+pub use wake::{QUIET, Wake};

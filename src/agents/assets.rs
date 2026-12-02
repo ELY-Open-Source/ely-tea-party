@@ -88,7 +88,7 @@ struct Strip {
 
 /// `frame` in BGRA, which gpui draws.
 fn bgra(mut frame: Frame) -> Frame {
-    for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+    for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     frame
@@ -288,7 +288,9 @@ mod tests {
                 let drawn = cell
                     .as_bytes(0)
                     .expect("a frame")
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[3] > 0);
                 assert!(drawn, "{}'s trinket {index} is empty", kind.stem());
             }

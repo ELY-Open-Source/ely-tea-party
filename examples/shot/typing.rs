@@ -12,7 +12,7 @@ use objc::{
 };
 
 /// US layout key codes and what each key types.
-const KEYS: [(&str, u16, &str); 42] = [
+const KEYS: [(&str, u16, &str); 43] = [
     (",", 43, ","),
     ("a", 0, "a"),
     ("b", 11, "b"),
@@ -40,6 +40,7 @@ const KEYS: [(&str, u16, &str); 42] = [
     ("m", 46, "m"),
     ("n", 45, "n"),
     ("q", 12, "q"),
+    ("r", 15, "r"),
     ("[", 33, "["),
     ("]", 30, "]"),
     ("space", 49, " "),
@@ -182,7 +183,9 @@ fn mouse(name: &str, flags: u64, number: u32) -> anyhow::Result<()> {
         let frame: CGRect = msg_send![content, frame];
         let height = frame.size.height;
         let points: Vec<CGPoint> = numbers
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| CGPoint::new(pair[0], height - pair[1]))
             .collect();
         let screens: *mut Object = msg_send![class!(NSScreen), screens];

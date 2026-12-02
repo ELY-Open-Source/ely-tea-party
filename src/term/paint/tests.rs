@@ -20,6 +20,7 @@ fn spans_count_columns_not_bytes() {
         text: "中 ab".into(),
         runs: vec![(4, style), (2, bold)],
         alone: Vec::new(),
+        keeps: false,
     };
     let spans: Vec<_> = spans(&row).into_iter().map(|(at, n, _)| (at, n)).collect();
     assert_eq!(spans, [(0, 2), (2, 2)]);
@@ -95,6 +96,7 @@ fn an_emoji_in_one_cell_shrinks_only_beside_a_character() {
         text: text.into(),
         runs: vec![(text.len(), style)],
         alone: vec![(0, "\u{26A0}\u{FE0F}".into(), style)],
+        keeps: false,
     };
     let fitted = |text: &str| glyphs::narrowed(&row(text), 0, "\u{26A0}\u{FE0F}", &look);
     assert!(fitted("  a").is_none(), "a free cell takes the overhang");

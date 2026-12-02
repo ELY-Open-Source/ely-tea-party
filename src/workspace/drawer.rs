@@ -192,7 +192,10 @@ impl Workspace {
         };
         match event {
             TerminalEvent::Title(title) => drawer.title.clone_from(title),
-            TerminalEvent::Folder(folder) => drawer.folder.clone_from(folder),
+            TerminalEvent::Folder(folder, host) if host.is_none() => {
+                drawer.folder.clone_from(folder)
+            }
+            TerminalEvent::Folder(..) => {}
             TerminalEvent::Bell if !(session.bell || shown && drawer.open) => {
                 log::debug!("app: a bell in session {id}'s hidden drawer");
                 session.bell = true;
@@ -202,15 +205,18 @@ impl Workspace {
             | TerminalEvent::Ended(_)
             | TerminalEvent::Speed(_)
             | TerminalEvent::Focused => {}
-            TerminalEvent::Dragged(key) => match self.files.read(cx).path(key) {
-                Some(path) => {
-                    log::info!("app: {} dragged onto a drawer", path.display());
-                    drawer
-                        .terminal
-                        .update(cx, |view, cx| view.type_paths(&[path], cx));
+            TerminalEvent::Dragged(key) => {
+                let remote = self.files.read(cx).remote().is_some();
+                match self.files.read(cx).path(key) {
+                    Some(path) => {
+                        log::info!("app: {} dragged onto a drawer", path.display());
+                        drawer
+                            .terminal
+                            .update(cx, |view, cx| view.type_paths(&[path], remote, cx));
+                    }
+                    None => log::warn!("app: a tree drag of {key} types nothing"),
                 }
-                None => log::warn!("app: a tree drag of {key} types nothing"),
-            },
+            }
             TerminalEvent::Exited(status) => {
                 log::info!("app: session {id}'s drawer ended, {status}");
                 self.close_drawer(index, window, cx);
@@ -261,10 +267,19 @@ impl Workspace {
             .relative()
             .flex_1()
             .min_h_0()
-            .children(
-                session
-                    .map(|session| super::panes::draw(&session.layout, session, &weak, window, cx)),
-            )
+            .children(session.map(|session| {
+                let many = session.panes.len() > 1;
+                div()
+                    .size_full()
+                    .when(many, |panes| panes.p(cx.theme().handle_hit()))
+                    .child(super::panes::draw(
+                        &session.layout,
+                        session,
+                        &weak,
+                        window,
+                        cx,
+                    ))
+            }))
             .children(
                 session
                     .and_then(|session| session.agent.as_ref())

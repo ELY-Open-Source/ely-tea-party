@@ -13,7 +13,14 @@ use super::{
 
 actions!(
     ely_tea_party,
-    [Find, FindNewer, PreviousPrompt, NextPrompt, Clear]
+    [
+        Find,
+        FindNewer,
+        PreviousPrompt,
+        NextPrompt,
+        Clear,
+        ResetModes
+    ]
 );
 
 /// The key context a terminal's root sets.

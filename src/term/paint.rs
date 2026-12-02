@@ -94,27 +94,25 @@ pub fn grid(
             let top = |index: usize| origin + point(px(0.), cell.height * index as f32);
             // A layer is ordered once, not per glyph; in one, quads lie under glyphs, so grounds, text and the cursor take one each.
             paint_pictures(&pictures, Layer::Under, origin, cell, window);
-            window.paint_layer(bounds, |window| {
-                edges::paint(&frame, bounds, origin, &look, window)
-            });
+            window.paint_layer(|window| edges::paint(&frame, bounds, origin, &look, window));
             paint_pictures(&pictures, Layer::Between, origin, cell, window);
-            window.paint_layer(bounds, |window| {
+            window.paint_layer(|window| {
                 for (index, row) in frame.rows.iter().enumerate() {
                     paint_text(row, top(index), &look, window);
                 }
             });
             paint_pictures(&pictures, Layer::Over, origin, cell, window);
             match (&preedit, at, &cursor) {
-                (Some(text), Some(at), _) => window.paint_layer(bounds, |window| {
-                    paint_preedit(text, at, origin, &look, window)
-                }),
+                (Some(text), Some(at), _) => {
+                    window.paint_layer(|window| paint_preedit(text, at, origin, &look, window))
+                }
                 (None, _, Some((cursor, shape))) => {
                     let at = input.read(cx).glide_position((cursor.row, cursor.column));
                     // Until it lands, the cursor draws again.
                     if at != (cursor.row as f32, cursor.column as f32) {
                         window.request_animation_frame();
                     }
-                    window.paint_layer(bounds, |window| {
+                    window.paint_layer(|window| {
                         paint_cursor(cursor, *shape, at, origin, &look, window)
                     })
                 }

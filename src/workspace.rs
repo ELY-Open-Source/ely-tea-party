@@ -53,10 +53,11 @@ use crate::{
     git::panel::{Acted, GitPanel},
     menus,
     sessions::{self, Program, Session},
-    settings::{PanelTab, SettingsStore, window::OpenSettings},
+    settings::{PanelTab, SettingsStore},
     term::{Events, Launch, Pty},
 };
 
+mod commands;
 mod control;
 mod folder;
 mod groups;
@@ -106,6 +107,8 @@ pub struct Workspace {
     found: Vec<crate::profiles::Found>,
     choosing_folder: bool,
     folder_actions: bool,
+    /// The Commands palette is open.
+    commands: bool,
     /// A close that waits for the user's word, and the programs it would end.
     leaving: Option<(Leave, Vec<String>)>,
     /// The sessions' groups, in the order their rows show.
@@ -130,7 +133,12 @@ impl Workspace {
         // A change the Git panel made shows in Files' marks too.
         let acted = cx.subscribe(&git, |this, _, _: &Acted, cx| {
             let folder = this.sessions[this.active].pane().folder.clone();
-            this.files.update(cx, |files, cx| files.show(&folder, cx));
+            this.files.update(cx, |files, cx| {
+                // Git marks this host's folder alone.
+                if files.remote().is_none() {
+                    files.show(&folder, None, cx)
+                }
+            });
         });
         let files = cx.new(|cx| {
             let mut files = Files::new(launch.cwd.clone());
@@ -165,6 +173,7 @@ impl Workspace {
             party_focus: cx.focus_handle(),
             meters: usage::Meters::default(),
             glide: panel::Glide::default(),
+            commands: false,
             leaving: None,
             groups: Vec::new(),
             _settings: cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
@@ -320,14 +329,7 @@ impl Render for Workspace {
             |settings| settings.show_panel = !settings.show_panel,
             cx,
         );
-        // No menu bar off macOS: a gear opens Settings. A narrow header clips its end, so the gear goes first.
-        let gear = (!cfg!(target_os = "macos")).then(|| {
-            IconButton::new("open-settings", IconName::Settings)
-                .variant(ButtonVariant::Ghost)
-                .size(ControlSize::Sm)
-                .tooltip(text(cx, "et.settings.title", &[]))
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
-        });
+        let gear = header::gear(cx);
         let end = div()
             .flex()
             .items_center()
@@ -338,6 +340,7 @@ impl Render for Workspace {
         let this = cx.entity();
         let mut shell = ColumnShell::new("workspace")
             .glass()
+            .headers(!window.is_fullscreen())
             .on_close(move |window, cx| {
                 if !this.update(cx, |this, cx| this.asks(Leave::Window, cx)) {
                     this.update(cx, |this, _| this.keep());
@@ -346,6 +349,7 @@ impl Render for Workspace {
             });
         let mut terminal = ShellColumn::new("terminal")
             .title(self.title().to_string())
+            .title_menu(rename::header(&cx.entity(), cx))
             .child(
                 div()
                     .relative()
@@ -365,29 +369,31 @@ impl Render for Workspace {
             let column = self
                 .side_column(Side::Sessions, cx)
                 .leading(left)
+                // Commands first, so a narrow header clips it last.
+                .action(self.commands_button(cx))
                 .action(party::party_button(cx.entity()))
                 .action(new)
                 .action(crate::profiles::button(&cx.entity(), &self.found, cx));
+            let rows = div()
+                .id("sessions")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_2()
+                // A row dropped off the rows goes last.
+                .on_drop(cx.listener(|this, moving: &sessions::Moving, _, cx| {
+                    this.move_sidebar_session(moving.from, usize::MAX, cx)
+                }))
+                // A double click off the rows opens a session.
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    if event.click_count() == 2 {
+                        this.new_session(window, cx)
+                    }
+                }))
+                .child(list);
             shell = shell.column(
                 column
-                    .child(
-                        div()
-                            .id("sessions")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .p_2()
-                            // A row dropped off the rows goes last.
-                            .on_drop(cx.listener(|this, moving: &sessions::Moving, _, cx| {
-                                this.move_sidebar_session(moving.from, usize::MAX, cx)
-                            }))
-                            // A double click off the rows opens a session.
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                if event.click_count() == 2 {
-                                    this.new_session(window, cx)
-                                }
-                            }))
-                            .child(list),
-                    )
+                    .child(self.with_pinned(rows.into_any_element(), cx))
                     .child(divider::sidebar(Side::Sessions, cx)),
             );
         } else {
@@ -399,14 +405,14 @@ impl Render for Workspace {
         } else {
             shell = shell.column(terminal.action(end));
         }
-        // The context sits above the focus root, so its keys work wherever focus is.
-        crate::interface::dress(div(), cx)
+        // The context sits above the focus root, so its keys work wherever focus is; the palette sits outside it.
+        let root = div()
             .size_full()
             .relative()
             .key_context(CONTEXT)
             // A press anywhere wakes the mascot; the terminals note the keys.
             .capture_any_mouse_down(|_, _, cx| crate::pet::touch(cx))
-            .on_scroll_wheel(|_, _, cx| crate::pet::touch(cx))
+            .on_scroll(|_, _, cx| crate::pet::touch(cx))
             .capture_key_down(|_, _, cx| crate::pet::touch(cx))
             .map(menus::window_actions)
             .on_action(
@@ -488,6 +494,7 @@ impl Render for Workspace {
             .children(bubble)
             .children(self.companion_bubble(window, cx))
             .child(crate::butler::outside_click_listener())
-            .children(self.switcher.clone())
+            .children(self.switcher.clone());
+        self.with_commands(root, cx)
     }
 }

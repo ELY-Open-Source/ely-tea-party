@@ -356,7 +356,7 @@ impl Chunks {
             dry: 0,
             sink: io::sink(),
         };
-        Tapped::new(pty, sender, 1)
+        Tapped::new(pty, sender, 1, Arc::new(Wake::new().expect("a wake")))
     }
 }
 
@@ -465,18 +465,17 @@ fn a_turn_s_bytes_with_more_waiting_wake_the_event_loop_once() {
 #[test]
 fn only_the_session_s_own_named_prompt_names_its_shell() {
     let (events, mut heard) = futures::channel::mpsc::unbounded();
-    let (mut kitty, mut titles, mut named, mut last) =
-        (Kitty::default(), Titles::default(), false, None);
-    let mut prompt = |body: &[u8], group: i32, named: &mut bool| {
-        let found = Found::Osc(body, body.len());
+    let (mut kitty, mut titles, mut shell, mut last) =
+        (Kitty::default(), Titles::default(), Shell::default(), None);
+    let mut rewriter = Prompts::default();
+    let mut prompt = |body: &[u8], group: i32, shell: &mut Shell| {
         report(
-            found,
+            Found::Osc(body, body.len()),
             &events,
             10,
             &mut last,
-            (&mut kitty, &mut titles, named),
-            &|| Some(group),
-            &|_, _| false,
+            (&mut kitty, &mut titles, shell, &mut rewriter),
+            (&|| Some(group), &|_, _| false, &|_| false),
         );
         match heard.try_recv() {
             Ok(PtyEvent::Mark(_, holder)) => holder,
@@ -485,16 +484,16 @@ fn only_the_session_s_own_named_prompt_names_its_shell() {
     };
     // A nested zsh names its prompts in its own group.
     assert_eq!(
-        prompt(b"133;A;aid=elyterminal", 20, &mut named),
+        prompt(b"133;A;aid=elyterminal", 20, &mut shell),
         Holder::Shell
     );
-    assert!(!named);
+    assert!(!shell.named);
     // Back in fish, its unnamed prompt is the shell's.
-    assert_eq!(prompt(b"133;A", 10, &mut named), Holder::Shell);
+    assert_eq!(prompt(b"133;A", 10, &mut shell), Holder::Shell);
     assert_eq!(
-        prompt(b"133;A;aid=elyterminal", 10, &mut named),
+        prompt(b"133;A;aid=elyterminal", 10, &mut shell),
         Holder::Shell
     );
-    assert!(named);
-    assert_eq!(prompt(b"133;A", 10, &mut named), Holder::Unknown);
+    assert!(shell.named);
+    assert_eq!(prompt(b"133;A", 10, &mut shell), Holder::Unknown);
 }

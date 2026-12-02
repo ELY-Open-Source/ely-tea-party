@@ -39,14 +39,15 @@ impl TerminalView {
                 self.records.mark(mark, *holder);
             }
             match event {
-                PtyEvent::Folder(folder) => {
+                PtyEvent::Folder(folder, host) => {
                     self.reports += 1;
-                    self.folder = Some(folder.clone());
-                    cx.emit(TerminalEvent::Folder(folder));
+                    self.folder = host.is_none().then(|| folder.clone());
+                    cx.emit(TerminalEvent::Folder(folder, host));
                 }
                 PtyEvent::Term(event) => self.term_event(event, cx),
                 PtyEvent::Speed(speed) => cx.emit(TerminalEvent::Speed(speed)),
                 PtyEvent::Mouse(mode) => self.mouse = mode,
+                PtyEvent::ModesReset => self.modes_reset(),
                 #[cfg(windows)]
                 PtyEvent::Win32(on) => self.win32 = on,
                 PtyEvent::Mark(Mark::Done(status), _) => self.finished(status, cx),

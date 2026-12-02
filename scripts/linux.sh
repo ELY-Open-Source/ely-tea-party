@@ -3,12 +3,12 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 docker build -q -t ely-tea-party-linux - >/dev/null <<'EOF'
-FROM rust:1.95
+FROM rust:1.98.1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev \
     libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev zsh fish xvfb \
  && rm -rf /var/lib/apt/lists/* \
- && rustup component add clippy rustfmt
+ && rustup component add clippy llvm-tools rustfmt
 # Root ignores the file modes the tests check, as in CI.
 RUN useradd --create-home ci \
  && mkdir -p /src /target /usr/local/cargo/registry /usr/local/cargo/git \
