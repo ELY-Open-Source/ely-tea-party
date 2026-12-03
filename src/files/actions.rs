@@ -22,12 +22,31 @@ pub(super) struct Creation {
 impl Files {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         log::info!("files: refreshing {}", self.root.display());
-        self.show(&self.root.clone(), cx);
+        self.show(&self.root.clone(), self.remote.clone(), cx);
     }
 
     pub(super) fn menu(&self, path: PathBuf, folder: bool, cx: &Context<Self>) -> Menu {
-        let (open, host, here) = (path.clone(), cx.entity(), here_folder(&path, folder));
         let refresh = cx.entity();
+        if self.remote.is_some() {
+            let copy = path;
+            return Menu::new()
+                .item(
+                    MenuItem::new(text(cx, "et.files.refresh", &[])).on_click(move |_, cx| {
+                        refresh.update(cx, |files, cx| files.refresh(cx));
+                    }),
+                )
+                .separator()
+                .item(MenuItem::new(text(cx, "et.files.copy_path", &[])).on_click(
+                    move |_, cx| match copy.to_str() {
+                        Some(text) => {
+                            log::info!("files: copied {text}");
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                        }
+                        None => log::error!("files: {} is no UTF-8 to copy", copy.display()),
+                    },
+                ));
+        }
+        let (open, host, here) = (path.clone(), cx.entity(), here_folder(&path, folder));
         let mut menu = Menu::new()
             .item(
                 MenuItem::new(text(cx, "et.files.open", &[])).on_click(move |_, cx| {

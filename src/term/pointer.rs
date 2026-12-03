@@ -8,14 +8,14 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, Context, DispatchPhase, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Task, Window,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, Task, Window,
 };
 
 use super::{
     links::Link,
     mouse::{self, Button, Gesture, MouseMode, Report, Tracking},
     view::TerminalView,
-    wheel,
+    wheel, zoom,
 };
 use crate::settings::SettingsStore;
 
@@ -46,6 +46,8 @@ pub struct Pointer {
     pub on_link: bool,
     /// Windows mouse reporting keeps fractional notches apart from local lines.
     report_rest: f32,
+    /// Ctrl's wheel travel short of a notch.
+    zoom_rest: f32,
 }
 
 /// The modifier whose click opens a link: Cmd on macOS, Ctrl elsewhere.
@@ -409,18 +411,24 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         crate::pet::touch(cx);
         let height = self.pointer.cell.height;
         if height <= Pixels::ZERO {
             return;
         }
         cx.stop_propagation();
+        let held = &event.modifiers;
+        if held.control && !held.shift && !held.alt && !held.platform {
+            let rest = &mut self.pointer.zoom_rest;
+            if let Some(notches) = wheel::notches(rest, event, height, wheel::settings) {
+                log::debug!("terminal {}: Ctrl's wheel zooms {notches}", self.pty.pid);
+                if notches != 0 {
+                    zoom::step(Some(notches as f32), cx);
+                }
+            }
+            return;
+        }
         let rows = self.pty.term.lock().screen_lines();
         let tracking = self.tracking(&event.modifiers);
         // A touchpad's pixels stay lines.

@@ -64,7 +64,7 @@ impl TerminalView {
             .overflow_y_scroll()
             .occlude()
             .track_scroll(&self.rail.scroll)
-            .on_scroll_wheel(cx.listener(|view, _, _, cx| {
+            .on_scroll(cx.listener(|view, _, _, cx| {
                 view.rail.hovered = None;
                 cx.notify();
             }));

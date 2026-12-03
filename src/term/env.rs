@@ -154,7 +154,7 @@ fn dedupe(value: &str, held: Option<&str>) -> String {
 }
 
 /// `value` with each `%NAME%` replaced once from `env`, as `til::env::expand_environment_strings` does; a name `env` lacks stays.
-fn expand(value: &str, env: &Env) -> String {
+pub(crate) fn expand(value: &str, env: &Env) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(open) = rest.find('%') {
@@ -298,8 +298,10 @@ fn values(handle: HKEY, key: &str) -> anyhow::Result<Vec<(String, u32, String)>>
             continue;
         }
         let units: Vec<u16> = data[..data_len as usize]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .take_while(|unit| *unit != 0)
             .collect();
         let name = String::from_utf16_lossy(&name[..name_len as usize]);

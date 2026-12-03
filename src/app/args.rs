@@ -4,7 +4,7 @@ use std::{ffi::OsString, path::PathBuf};
 
 use anyhow::Context as _;
 
-const USAGE: &str = "usage: ely-tea-party [FOLDER | --working-directory FOLDER | --startingDirectory FOLDER | -d FOLDER] [-e PROGRAM [ARG...]]";
+const USAGE: &str = "usage: ely-tea-party [FOLDER | --working-directory FOLDER | --working-directory=FOLDER | --startingDirectory FOLDER | --startingDirectory=FOLDER | -d FOLDER] [-T TITLE] [-e PROGRAM [ARG...]]";
 
 /// xdg-terminal-exec's, Windows Terminal's and the short form.
 const FOLDER_OPTIONS: [&str; 3] = ["--working-directory", "--startingDirectory", "-d"];
@@ -16,6 +16,8 @@ pub struct Args {
     pub folder: Option<PathBuf>,
     /// Everything after `-e`, as written.
     pub command: Option<(String, Vec<String>)>,
+    /// `-T`'s, the first session's name, as `x-terminal-emulator` passes a title.
+    pub title: Option<String>,
 }
 
 /// Whether COM started this copy, `-Embedding` alone, to take a console session Windows hands over.
@@ -29,7 +31,23 @@ pub fn embedded(args: impl Iterator<Item = OsString>) -> bool {
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
     let mut folder = None;
     let mut command = None;
+    let mut title = None;
     while let Some(arg) = args.next() {
+        if arg == "-T" {
+            anyhow::ensure!(title.is_none(), "app: more than one -T; {USAGE}");
+            let named = args
+                .next()
+                .with_context(|| format!("app: -T has no title; {USAGE}"))?;
+            let named = named.into_string().map_err(|named| {
+                anyhow::anyhow!("app: -T's {} is not UTF-8", named.to_string_lossy())
+            })?;
+            // Trimmed as a rename trims a session's name; a blank one names nothing.
+            let named = named.trim().to_string();
+            anyhow::ensure!(!named.is_empty(), "app: -T's title is blank; {USAGE}");
+            log::info!("app: the first session is named {named:?}, as asked");
+            title = Some(named);
+            continue;
+        }
         if arg == "-e" {
             let words = args
                 .by_ref()
@@ -47,7 +65,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
             break;
         }
         anyhow::ensure!(folder.is_none(), "app: more than one folder; {USAGE}");
-        let arg = if FOLDER_OPTIONS.iter().any(|option| arg == *option) {
+        let arg = if let Some(value) = joined(&arg) {
+            anyhow::ensure!(
+                !value.is_empty(),
+                "app: the folder option has no value; {USAGE}"
+            );
+            value
+        } else if FOLDER_OPTIONS.iter().any(|option| arg == *option) {
             args.next()
                 .with_context(|| format!("app: the folder option has no value; {USAGE}"))?
         } else {
@@ -55,7 +79,22 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Args> {
         };
         folder = Some(named(arg)?);
     }
-    Ok(Args { folder, command })
+    Ok(Args {
+        folder,
+        command,
+        title,
+    })
+}
+
+/// The folder of a long option and its value in one word, `--working-directory=FOLDER`, as a desktop's Open in Terminal passes it.
+fn joined(arg: &OsString) -> Option<OsString> {
+    let bytes = arg.as_encoded_bytes();
+    FOLDER_OPTIONS
+        .iter()
+        .filter(|option| option.starts_with("--"))
+        .find_map(|option| bytes.strip_prefix(option.as_bytes())?.strip_prefix(b"="))
+        // SAFETY: split right after the ASCII `=`, so the rest is still a valid encoding.
+        .map(|rest| unsafe { OsString::from_encoded_bytes_unchecked(rest.to_vec()) })
 }
 
 /// The folder `arg` names, as a full path.
@@ -103,7 +142,8 @@ mod tests {
             parse(args(&[])).expect("no argument"),
             Args {
                 folder: None,
-                command: None
+                command: None,
+                title: None
             }
         );
         let here = std::env::temp_dir();
@@ -128,6 +168,20 @@ mod tests {
                 "{option}"
             );
         }
+    }
+
+    #[test]
+    fn a_long_option_and_its_folder_in_one_word_name_the_folder() {
+        let here = std::env::temp_dir();
+        let here = here.to_str().expect("text");
+        for option in ["--working-directory", "--startingDirectory"] {
+            let named = folder(&[&format!("{option}={here}")]).expect(option);
+            assert_eq!(named, Some(std::path::absolute(here).expect("a full path")));
+            let error = folder(&[&format!("{option}=")]).expect_err("no value");
+            assert!(error.to_string().contains("no value"), "{error}");
+        }
+        // A folder named like an option alone, as `-d=x`, stays a folder.
+        assert!(folder(&["-d=nowhere"]).is_err());
     }
 
     #[test]
@@ -174,6 +228,26 @@ mod tests {
             parsed.command,
             Some(("sh".into(), vec!["-e".into(), "-d".into(), here.into()]))
         );
+    }
+
+    #[test]
+    fn t_names_the_first_session_as_x_terminal_emulator_passes_it() {
+        let parsed = parse(args(&["-T", "Monitor", "-e", "top"])).expect("a title");
+        assert_eq!(parsed.title.as_deref(), Some("Monitor"));
+        assert_eq!(parsed.command, Some(("top".into(), Vec::new())));
+        let parsed = parse(args(&["-e", "sh", "-T", "x"])).expect("its own");
+        assert_eq!(parsed.title, None, "after -e, -T is the program's");
+        assert!(parse(args(&["-T"])).is_err(), "no title");
+        for blank in ["", " "] {
+            assert!(parse(args(&["-T", blank])).is_err(), "{blank:?}");
+        }
+        let parsed = parse(args(&["-T", " a "])).expect("a title");
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("a"),
+            "trimmed as a rename trims"
+        );
+        assert!(parse(args(&["-T", "a", "-T", "b"])).is_err(), "two titles");
     }
 
     #[test]

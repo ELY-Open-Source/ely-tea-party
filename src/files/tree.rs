@@ -277,6 +277,11 @@ impl Files {
                     if event.click_count() == 2 {
                         if click.folder {
                             this.toggle(click.path.clone(), cx);
+                        } else if this.remote.is_some() {
+                            log::info!(
+                                "files: {} lies on another host; it opens nowhere here",
+                                click.path.display()
+                            );
                         } else {
                             cx.open_with_system(&click.path);
                         }
@@ -330,7 +335,14 @@ impl Files {
                 at
             }
             "enter" => {
-                cx.open_with_system(&row.path);
+                if self.remote.is_some() {
+                    log::info!(
+                        "files: {} lies on another host; it opens nowhere here",
+                        row.path.display()
+                    );
+                } else {
+                    cx.open_with_system(&row.path);
+                }
                 at
             }
             _ => return false,

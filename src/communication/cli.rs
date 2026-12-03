@@ -112,7 +112,7 @@ pub(super) fn parse(args: &[String]) -> anyhow::Result<Command> {
             args.len() % 2 == 1,
             "messages: each list filter needs a value"
         );
-        for pair in args[1..].chunks_exact(2) {
+        for pair in args[1..].as_chunks::<2>().0 {
             let slot = match pair[0].as_str() {
                 "--agent" => &mut agent,
                 "--folder" => &mut folder,

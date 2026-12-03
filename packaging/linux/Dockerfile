@@ -1,4 +1,4 @@
-FROM rust:1.95.0-bookworm AS rust
+FROM rust:1.98.1-bookworm AS rust
 FROM node:22.23.4-bookworm AS node
 FROM ubuntu:22.04
 
@@ -16,5 +16,5 @@ RUN sed -i 's|http://|https://|g' /etc/apt/sources.list \
     libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev \
     dpkg-dev rpm patchelf file xz-utils desktop-file-utils shellcheck lintian xvfb \
  && rm -rf /var/lib/apt/lists/* \
- && rustup component add clippy rustfmt
+ && rustup component add clippy llvm-tools rustfmt
 WORKDIR /src

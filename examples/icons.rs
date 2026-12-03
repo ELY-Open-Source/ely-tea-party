@@ -88,7 +88,7 @@ fn draw(tree: &usvg::Tree, side: u32) -> anyhow::Result<Vec<u8>> {
         image::imageops::resize(&drawn, side, side, image::imageops::FilterType::Lanczos3)
             .into_raw();
     // Lanczos overshoots; premultiplied color never exceeds its alpha.
-    for pixel in shrunk.chunks_exact_mut(4) {
+    for pixel in shrunk.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         pixel[..3]
             .iter_mut()

@@ -5,10 +5,7 @@ mod profiles;
 mod store;
 pub mod window;
 
-use std::{
-    ops::RangeInclusive,
-    path::{Path, PathBuf},
-};
+use std::ops::RangeInclusive;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -118,7 +115,7 @@ pub enum PanelTab {
     Activity,
 }
 
-/// Where the background picture paints: the terminal's column or the window below the title bar.
+/// Where the background picture paints: the terminal's column or the whole window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundScope {
@@ -146,6 +143,8 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     /// The keys the user chose, by command; a command left out keeps its own.
     pub shortcuts: crate::keymap::Shortcuts,
+    /// The commands whose buttons stand at the sessions column's foot, by name.
+    pub pinned: Vec<String>,
     pub theme: String,
     /// The theme while the system is dark; none keeps `theme`.
     pub dark_theme: Option<String>,
@@ -153,7 +152,7 @@ pub struct Settings {
     pub custom_themes: Vec<themes::CustomTheme>,
     /// A picture under the terminal; empty for none.
     pub background_image: String,
-    /// Where the picture paints: the terminal's column or the window below the title bar.
+    /// Where the picture paints: the terminal's column or the whole window.
     pub background_scope: BackgroundScope,
     /// How the picture fills its box, as CSS's `background-size`.
     pub background_size: PictureSize,
@@ -272,6 +271,7 @@ impl Default for Settings {
             start_folder: String::new(),
             profiles: Vec::new(),
             shortcuts: crate::keymap::Shortcuts::new(),
+            pinned: Vec::new(),
             theme: themes::default_id().into(),
             dark_theme: None,
             custom_themes: Vec::new(),
@@ -309,7 +309,7 @@ impl Default for Settings {
             padding_y: 8.0,
             scrollback: 10_000,
             option_as_alt: OptionAsAlt::Off,
-            natural_text_editing: false,
+            natural_text_editing: cfg!(target_os = "macos"),
             copy_on_select: false,
             restore_sessions: true,
             right_click_paste: cfg!(windows),
@@ -358,6 +358,7 @@ impl Settings {
         self.butler.validate()?;
         within("interface_size", self.interface_size, &INTERFACE_SIZE)?;
         crate::keymap::check(&self.shortcuts)?;
+        crate::keymap::check_pinned(&self.pinned)?;
         within("font_size", self.font_size, &FONT_SIZE)?;
         let zoom_span = FONT_SIZE.end() - FONT_SIZE.start();
         within("font_zoom", self.font_zoom, &(-zoom_span..=zoom_span))?;
@@ -423,7 +424,7 @@ impl Settings {
             "font_fallbacks holds an empty family"
         );
         if !self.shell.is_empty() {
-            program_path(&self.shell)?;
+            program::console(&program_path(&self.shell)?).context("shell")?;
         }
         if !self.start_folder.is_empty() {
             start_folder(&self.start_folder)?;
@@ -446,50 +447,13 @@ impl Settings {
     }
 }
 
-/// The background picture: a full path to a file.
-pub fn background_image(image: &str) -> anyhow::Result<PathBuf> {
-    let path = Path::new(image);
-    anyhow::ensure!(
-        path.is_absolute(),
-        "background_image is {image:?}, not a full path"
-    );
-    anyhow::ensure!(
-        path.is_file(),
-        "background_image is {image:?}, which names no file"
-    );
-    Ok(path.to_path_buf())
-}
-
-/// `folder` to start sessions in: a full path that exists.
-pub fn start_folder(folder: &str) -> anyhow::Result<PathBuf> {
-    let path = Path::new(folder);
-    anyhow::ensure!(
-        path.is_absolute(),
-        "start_folder is {folder:?}, not a full path"
-    );
-    anyhow::ensure!(
-        path.is_dir(),
-        "start_folder is {folder:?}, which names no folder"
-    );
-    Ok(path.to_path_buf())
-}
-
-fn within<T: PartialOrd + std::fmt::Display>(
-    field: &str,
-    value: T,
-    range: &RangeInclusive<T>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        range.contains(&value),
-        "{field} is {value}, outside {} to {}",
-        range.start(),
-        range.end()
-    );
-    Ok(())
-}
-
+mod paths;
 mod program;
 
+use paths::within;
+pub use paths::{background_image, start_folder};
+#[cfg(windows)]
+pub use program::{alias, console};
 #[cfg(test)]
 use program::{find, program};
 pub use program::{program_path, program_path_in};

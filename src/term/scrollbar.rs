@@ -1,4 +1,4 @@
-//! The terminal's scrollbar: a thumb over the history, in Ely's sizes and colors, that a drag moves through it, whatever the wheel is bound to.
+//! The terminal's scrollbar: a thumb over the history, thin at rest and Ely's own width under the pointer or a drag, that a drag moves through it, whatever the wheel is bound to.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -8,18 +8,34 @@ use alacritty_terminal::{
 };
 use ely_gpui_component::theme::ActiveTheme;
 use gpui::{
-    AnyElement, AppContext as _, Context, DragMoveEvent, EmptyView, EntityId, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled, Window,
-    div, relative,
+    AnyElement, App, AppContext as _, Context, DispatchPhase, DragMoveEvent, ElementId, EmptyView,
+    Entity, EntityId, FileDropEvent, HitboxBehavior, HoverListenerMode, InteractiveElement,
+    IntoElement, MouseButton, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, Window, canvas, div, relative,
 };
 
 use super::view::TerminalView;
 
-/// A drag of the thumb: its view, how far down the history the view stood as it began, and the drag's first point.
+thread_local! {
+    /// The view whose thumb a drag holds now.
+    static HELD: Cell<Option<EntityId>> = const { Cell::new(None) };
+}
+
+/// A drag of the thumb: its view, how far down the history the view stood as it began, the drag's first point, and whether it began.
 pub(super) struct ThumbDrag {
     owner: EntityId,
     from: f32,
     anchor: Rc<Cell<Option<Pixels>>>,
+    held: Cell<bool>,
+}
+
+impl Drop for ThumbDrag {
+    /// gpui drops the drag's value once the drag ends.
+    fn drop(&mut self) {
+        if self.held.get() {
+            HELD.set(None);
+        }
+    }
 }
 
 /// Where the view stands in the history: the lines above the screen, the screen's lines, and how far up the view is.
@@ -56,13 +72,22 @@ impl Span {
 }
 
 /// The bar along the view's right edge, over the padding there; none without history, as on the alternate screen.
-pub(super) fn bar(span: Span, window: &Window, cx: &Context<TerminalView>) -> Option<AnyElement> {
+pub(super) fn bar(
+    span: Span,
+    window: &mut Window,
+    cx: &mut Context<TerminalView>,
+) -> Option<AnyElement> {
     if span.history == 0 {
         return None;
     }
+    let owner = cx.entity_id();
+    // Lives while its bar draws, so a bar drawn again starts outside.
+    let key = ElementId::NamedInteger("scrollbar-over".into(), owner.as_u64());
+    let over = window.use_keyed_state(key, cx, |_, _| Over::default());
     let theme = cx.theme();
     let rem = window.rem_size();
     let thickness = theme.scrollbar_thickness().to_pixels(rem);
+    let (track, thin) = (theme.scrollbar_track().to_pixels(rem), thickness / 3.0);
     let min_thumb = theme.scrollbar_min_thumb().to_pixels(rem);
     let (idle, busy) = (theme.colors.fg.opacity(0.22), theme.colors.fg.opacity(0.42));
     let ratio = span.ratio();
@@ -74,25 +99,42 @@ pub(super) fn bar(span: Span, window: &Window, cx: &Context<TerminalView>) -> Op
         owner: cx.entity_id(),
         from: ratio,
         anchor: Rc::default(),
+        held: Cell::new(false),
     };
+    // Windows sends no mouse exit, only the window's hover change, which a file drag leaves as it was.
+    let dragging = cx.has_active_drag();
+    let present = !cfg!(windows) || window.is_window_hovered() || dragging;
+    let seen = over.read(cx);
+    let pointed = if dragging { seen.dragged } else { seen.hovered };
+    let wide = HELD.get() == Some(owner) || (seen.inside && present && pointed);
+    let line = div()
+        .w(if wide { thickness } else { thin })
+        .h_full()
+        .rounded_full()
+        .bg(if wide { busy } else { idle });
+    // The thumb takes presses across the track, whatever width it draws.
     let thumb = div()
         .id("thumb")
-        .w(thickness)
+        .w_full()
         .h(relative(span.share()))
         .min_h(min_thumb)
         .flex_shrink_0()
-        .rounded_full()
-        .bg(idle)
-        .hover(|style| style.bg(busy))
-        .on_drag(drag, |_, _, _, cx| cx.new(|_| EmptyView));
+        .flex()
+        .justify_end()
+        .child(line)
+        .on_drag(drag, |drag, _, _, cx| {
+            drag.held.set(true);
+            HELD.set(Some(drag.owner));
+            cx.new(|_| EmptyView)
+        });
     let bar = div()
         .id("scrollbar")
         .absolute()
         .top_0()
         .bottom_0()
         .right_0()
-        .w(thickness * 2.0)
-        .pl(thickness * 0.5)
+        .w(track)
+        .pr(thin)
         .flex()
         .flex_col()
         .occlude()
@@ -102,10 +144,77 @@ pub(super) fn bar(span: Span, window: &Window, cx: &Context<TerminalView>) -> Op
             cx.listener(|view, _, window, cx| window.focus(&view.focus, cx)),
         )
         .on_drag_move(cx.listener(TerminalView::drag_thumb))
+        // gpui tests this at every frame, so it follows the layout and what lies in front.
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover({
+            let over = over.clone();
+            move |hovered, _, cx| set(&over, cx, |over| over.hovered = *hovered)
+        })
+        .child(watch(over))
         .child(above)
         .child(thumb)
         .child(below);
     Some(bar.into_any_element())
+}
+
+/// What the bar knows of the pointer: in the window, over the bar as gpui tests it, and over it during a drag, which gpui hides.
+#[derive(Default)]
+struct Over {
+    inside: bool,
+    hovered: bool,
+    dragged: bool,
+}
+
+/// Changes the bar's `Over`, drawing its view again when it changes.
+fn set(over: &Entity<Over>, cx: &mut App, change: impl FnOnce(&mut Over)) {
+    over.update(cx, |over, cx| {
+        let was = (over.inside, over.hovered, over.dragged);
+        change(over);
+        if was != (over.inside, over.hovered, over.dragged) {
+            cx.notify();
+        }
+    })
+}
+
+/// The pointer left the window; gpui's own hover stays as gpui last told it, since it tells only changes.
+fn leave(over: &mut Over) {
+    over.inside = false;
+    over.dragged = false;
+}
+
+/// Follows the pointer into and out of the window, and over the bar during a drag, ahead of whatever is drawn in front.
+fn watch(over: Entity<Over>) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let moved = over.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    // A file drag's moves keep the keyboard's modality, which hides hover.
+                    let at = hitbox.bounds.contains(&event.position);
+                    let dragged =
+                        hitbox.is_hovered(window) || (window.last_input_was_keyboard() && at);
+                    set(&moved, cx, |over| {
+                        over.inside = true;
+                        over.dragged = dragged;
+                    });
+                }
+            });
+            let exited = over.clone();
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    set(&exited, cx, leave);
+                }
+            });
+            window.on_mouse_event(move |event: &FileDropEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && matches!(event, FileDropEvent::Exited) {
+                    set(&over, cx, leave);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 impl TerminalView {
@@ -172,5 +281,24 @@ mod tests {
         assert_eq!(span(0).offset_at(0.5), 150);
         assert_eq!(span(0).offset_at(-0.2), 300, "past the track's ends");
         assert_eq!(span(0).offset_at(1.3), 0);
+    }
+
+    #[test]
+    fn a_thumb_stays_held_until_its_started_drag_goes() {
+        let drag = |held| ThumbDrag {
+            owner: EntityId::from(7u64),
+            from: 1.0,
+            anchor: Rc::default(),
+            held: Cell::new(held),
+        };
+        HELD.set(Some(EntityId::from(7u64)));
+        drop(drag(false));
+        assert_eq!(
+            HELD.get(),
+            Some(EntityId::from(7u64)),
+            "a drawn bar's value"
+        );
+        drop(drag(true));
+        assert_eq!(HELD.get(), None, "the drag ended");
     }
 }

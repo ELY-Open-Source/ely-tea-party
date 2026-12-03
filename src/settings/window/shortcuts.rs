@@ -10,8 +10,7 @@ use ely_gpui_component::{
     typography::KbdCombo,
 };
 use gpui::{
-    App, Context, Div, Entity, Keystroke, ParentElement, SharedString, Styled, Subscription,
-    Window, div,
+    Context, Div, Entity, Keystroke, ParentElement, SharedString, Styled, Subscription, Window, div,
 };
 
 use super::{SettingsWindow, set};
@@ -24,15 +23,6 @@ use crate::{
 pub(super) struct Recording {
     name: String,
     _keys: Subscription,
-}
-
-/// A command's words, a session's number among them.
-fn title(command: &Command, cx: &App) -> SharedString {
-    let number = command.number.map(|number| number.to_string());
-    match &number {
-        Some(number) => text(cx, command.label, &[("number", number)]),
-        None => text(cx, command.label, &[]),
-    }
 }
 
 /// Whether a command's words or keys hold every word of `query`.
@@ -59,7 +49,7 @@ impl SettingsWindow {
                 .iter()
                 .filter(|command| {
                     kept(
-                        &title(command, cx),
+                        &command.title(cx),
                         &command.keys(shortcuts, &commands),
                         &query,
                     )
@@ -89,7 +79,14 @@ impl SettingsWindow {
             .as_ref()
             .is_some_and(|recording| recording.name == name);
         let keys = command.keys(shortcuts, commands);
-        let shown = div().flex().items_center().gap_2();
+        // Many keys wrap, so the buttons after them stay in the window.
+        let shown = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .min_w_0()
+            .items_center()
+            .gap_2();
         let shown = if recording {
             shown.child(text(cx, "et.keys.press", &[]))
         } else if keys.is_empty() {
@@ -126,14 +123,46 @@ impl SettingsWindow {
                 });
             })
         });
+        let pin = command.pinnable().then(|| {
+            let pinned = SettingsStore::get(cx).pinned.contains(&command.name);
+            let (icon, tip) = match pinned {
+                true => (IconName::PinOff, "et.keys.unpin"),
+                false => (IconName::Pin, "et.keys.pin"),
+            };
+            let (this, name) = (cx.entity(), command.name.clone());
+            IconButton::new(SharedString::from(format!("pin-{name}")), icon)
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(text(cx, tip, &[]))
+                .on_click(move |_, _, cx| {
+                    let change = match pinned {
+                        true => format!("{name} leaves the sessions column"),
+                        false => format!("{name} is pinned to the sessions column"),
+                    };
+                    let name = name.clone();
+                    set(&this, change, cx, move |settings| match pinned {
+                        true => settings.pinned.retain(|kept| *kept != name),
+                        false => settings.pinned.push(name),
+                    });
+                })
+        });
         let control = div()
             .flex()
+            .min_w_0()
             .items_center()
             .gap_2()
             .child(shown)
-            .child(change)
-            .children(own);
-        let row = SettingsRow::new(title(command, cx)).control(control);
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(change)
+                    .children(own)
+                    .children(pin),
+            );
+        let row = SettingsRow::new(command.title(cx)).control(control);
         match &self.key_refused {
             Some((refused, why)) if *refused == command.name => row.description(why.clone()),
             _ => row,
@@ -181,7 +210,7 @@ impl SettingsWindow {
         let keys = match stroke.key.as_str() {
             "escape" if bare => return log::info!("settings: {name} keeps its keys"),
             "backspace" | "delete" if bare => Vec::new(),
-            _ => vec![stroke.unparse()],
+            _ => vec![stroke.unparse(crate::menus::OS)],
         };
         let saved = SettingsStore::update(cx, |settings| {
             settings.shortcuts.insert(name.clone(), keys.clone());

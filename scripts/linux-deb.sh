@@ -50,4 +50,26 @@ Description: Terminal on GPUI and Ely
  and configurable appearance.
 EOF
 (cd "$package" && find usr -type f -exec md5sum {} +) > "$package/DEBIAN/md5sums"
+# The desktop's default terminal: an x-terminal-emulator alternative, as Debian's terminals register.
+cat > "$package/DEBIAN/postinst" <<'SCRIPT'
+#!/bin/sh
+set -e
+case "$1" in configure|abort-upgrade|abort-deconfigure|abort-remove)
+    update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/ely-tea-party 20 ;;
+esac
+SCRIPT
+# A deconfigure keeps the package and the user's choice of it; a downgrade may go to a release without these scripts.
+cat > "$package/DEBIAN/prerm" <<SCRIPT
+#!/bin/sh
+set -e
+case "\$1" in
+remove) update-alternatives --remove x-terminal-emulator /usr/bin/ely-tea-party ;;
+upgrade)
+    if dpkg --compare-versions "\$2" lt "$version"; then
+        update-alternatives --remove x-terminal-emulator /usr/bin/ely-tea-party
+    fi
+    ;;
+esac
+SCRIPT
+chmod 755 "$package/DEBIAN/postinst" "$package/DEBIAN/prerm"
 dpkg-deb --root-owner-group --build "$package" "$out/ely-tea-party_${version}_amd64.deb"
