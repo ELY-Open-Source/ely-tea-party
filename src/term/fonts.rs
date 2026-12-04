@@ -1,8 +1,8 @@
 //! The terminal's font, cell and metrics.
 
 use gpui::{
-    Font, FontFallbacks, FontFeatures, FontId, FontStyle, FontWeight, Pixels, TextSystem, Window,
-    px, size,
+    Font, FontFallbacks, FontFeatures, FontId, FontStyle, FontWeight, Pixels, Size, TextSystem,
+    Window, px, size,
 };
 
 use super::{ink::Ink, paint::Look};
@@ -26,13 +26,120 @@ pub fn load_font(font: &Font, system: &TextSystem) -> anyhow::Result<FontId> {
     Ok(id)
 }
 
-/// Font, cell and metrics at `points` on this window.
-pub(super) fn look(
+/// Key for cached font metrics; changes when font settings, zoom or display scale change.
+#[derive(PartialEq, Eq)]
+struct Key {
+    font_family: String,
+    ligatures: bool,
+    font_fallbacks: Vec<String>,
+    font_weight: u32,
+    cjk_font: String,
+    line_height: u32,
+    points: u32,
+    scale: u32,
+}
+
+impl Key {
+    fn matches(&self, settings: &Settings, points: f32, scale: f32) -> bool {
+        self.font_family == settings.font_family
+            && self.ligatures == settings.ligatures
+            && self.font_fallbacks == settings.font_fallbacks
+            && self.font_weight == settings.font_weight.to_bits()
+            && self.cjk_font == settings.cjk_font
+            && self.line_height == settings.line_height.to_bits()
+            && self.points == points.to_bits()
+            && self.scale == scale.to_bits()
+    }
+
+    fn of(settings: &Settings, points: f32, scale: f32) -> Self {
+        Self {
+            font_family: settings.font_family.clone(),
+            ligatures: settings.ligatures,
+            font_fallbacks: settings.font_fallbacks.clone(),
+            font_weight: settings.font_weight.to_bits(),
+            cjk_font: settings.cjk_font.clone(),
+            line_height: settings.line_height.to_bits(),
+            points: points.to_bits(),
+            scale: scale.to_bits(),
+        }
+    }
+}
+
+/// Resolved font and cell metrics, independent of theme colors.
+struct Metrics {
+    font: Font,
+    font_id: FontId,
+    icons: Font,
+    cjk: Option<Font>,
+    size: Pixels,
+    cell: Size<Pixels>,
+    baseline: Pixels,
+    descent: Pixels,
+    rule: Pixels,
+}
+
+impl Metrics {
+    fn look(&self, ink: &Ink) -> Look {
+        Look {
+            font_id: self.font_id,
+            icons: self.icons.clone(),
+            cjk: self.cjk.clone(),
+            baseline: self.baseline,
+            descent: self.descent,
+            rule: self.rule,
+            size: self.size,
+            cell: self.cell,
+            font: self.font.clone(),
+            cursor: ink.cursor,
+            cursor_text: ink.cursor_text,
+            fg: ink.fg,
+            bg: ink.bg,
+        }
+    }
+}
+
+/// Cached font metrics for a terminal view, avoiding per-frame font resolution and measurement.
+#[derive(Default)]
+pub(super) struct Cache {
+    cached: Option<(Key, Metrics)>,
+}
+
+impl Cache {
+    /// Font, cell and metrics at `points` on this window, reused while font inputs stay the same.
+    pub(super) fn look(
+        &mut self,
+        settings: &Settings,
+        points: f32,
+        ink: &Ink,
+        window: &Window,
+    ) -> anyhow::Result<Look> {
+        let scale = window.scale_factor();
+        if let Some((key, metrics)) = &self.cached
+            && key.matches(settings, points, scale)
+        {
+            return Ok(metrics.look(ink));
+        }
+        match measure(settings, points, scale, window) {
+            Ok(metrics) => {
+                let look = metrics.look(ink);
+                self.cached = Some((Key::of(settings, points, scale), metrics));
+                Ok(look)
+            }
+            Err(error) => {
+                self.cached = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Resolves and measures the terminal's font at `points` and `scale`.
+fn measure(
     settings: &Settings,
     points: f32,
-    ink: &Ink,
+    scale: f32,
     window: &Window,
-) -> anyhow::Result<Look> {
+) -> anyhow::Result<Metrics> {
     let font = Font {
         family: settings.font_family.clone().into(),
         features: if settings.ligatures {
@@ -51,7 +158,6 @@ pub(super) fn look(
     let advance = system
         .advance(id, text, 'M')
         .map_err(|error| anyhow::anyhow!("{} cannot measure M: {error}", settings.font_family))?;
-    let scale = window.scale_factor();
     let snap = |length: Pixels| px((f32::from(length) * scale).round() / scale);
     let cell = size(
         snap(advance.width).max(px(1.)),
@@ -67,7 +173,7 @@ pub(super) fn look(
         family: settings.cjk_font.clone().into(),
         ..font.clone()
     });
-    Ok(Look {
+    Ok(Metrics {
         font_id: id,
         icons,
         cjk,
@@ -77,10 +183,6 @@ pub(super) fn look(
         size: text,
         cell,
         font,
-        cursor: ink.cursor,
-        cursor_text: ink.cursor_text,
-        fg: ink.fg,
-        bg: ink.bg,
     })
 }
 
@@ -152,5 +254,37 @@ mod tests {
         ] {
             assert!(!super::cjk(ch), "{ch}");
         }
+    }
+
+    #[test]
+    fn cache_key_detects_any_font_metric_change() {
+        let mut settings = crate::settings::Settings::default();
+        let key = super::Key::of(&settings, 14., 2.);
+        assert!(key.matches(&settings, 14., 2.));
+        assert!(!key.matches(&settings, 15., 2.));
+        assert!(!key.matches(&settings, 14., 1.));
+
+        settings.font_family = "Menlo".into();
+        assert!(!key.matches(&settings, 14., 2.));
+        settings = crate::settings::Settings::default();
+
+        settings.ligatures = !settings.ligatures;
+        assert!(!key.matches(&settings, 14., 2.));
+        settings = crate::settings::Settings::default();
+
+        settings.font_fallbacks = vec!["Menlo".into()];
+        assert!(!key.matches(&settings, 14., 2.));
+        settings = crate::settings::Settings::default();
+
+        settings.font_weight = 600.;
+        assert!(!key.matches(&settings, 14., 2.));
+        settings = crate::settings::Settings::default();
+
+        settings.cjk_font = "PingFang SC".into();
+        assert!(!key.matches(&settings, 14., 2.));
+        settings = crate::settings::Settings::default();
+
+        settings.line_height = 1.5;
+        assert!(!key.matches(&settings, 14., 2.));
     }
 }

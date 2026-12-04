@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use ely_gpui_component::{
     buttons::{ButtonVariant, IconButton},
+    i18n::text,
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
     typography::Caption,
@@ -302,7 +303,7 @@ impl Workspace {
         let close = IconButton::new("close-drawer", IconName::X)
             .variant(ButtonVariant::Ghost)
             .size(ControlSize::Sm)
-            .tooltip("Close drawer")
+            .tooltip(text(cx, "et.drawer.close", &[]))
             .on_click(move |_, window, cx| {
                 workspace.update(cx, |this, cx| this.close_drawer(this.active, window, cx))
             });

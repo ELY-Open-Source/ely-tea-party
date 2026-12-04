@@ -1,5 +1,8 @@
 use ely_gpui_component::theme::{ActiveTheme, Mix};
-use gpui::{App, Bounds, IntoElement, Styled, canvas, fill, point, prelude::FluentBuilder, size};
+use gpui::{
+    App, Bounds, DispatchPhase, IntoElement, MouseExitEvent, MouseMoveEvent, Styled, canvas, fill,
+    point, prelude::FluentBuilder, size,
+};
 
 use super::widths::Side;
 
@@ -9,14 +12,44 @@ pub(super) fn sidebar(side: Side, cx: &App) -> impl IntoElement {
     let (line, lit) = (color(cx), theme.colors.focus);
     let stroke = theme.hairline() * 2.;
     let grip = theme.grip();
+    let key = match side {
+        Side::Sessions => "sidebar-divider-sessions",
+        Side::Panel => "sidebar-divider-panel",
+    };
     canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let color = if bounds.contains(&window.mouse_position()) {
-                lit
-            } else {
-                line
-            };
+        move |bounds, window, cx| {
+            window.use_keyed_state(key, cx, |window, _| {
+                bounds.contains(&window.mouse_position())
+            })
+        },
+        move |bounds, hovered, window, cx| {
+            let present = !cfg!(windows) || window.is_window_hovered();
+            let over = present && *hovered.read(cx) && bounds.contains(&window.mouse_position());
+            let color = if over { lit } else { line };
+            let moved = hovered.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let over = bounds.contains(&event.position);
+                    moved.update(cx, |state, cx| {
+                        if *state != over {
+                            *state = over;
+                            cx.notify();
+                            window.refresh();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    hovered.update(cx, |state, cx| {
+                        if *state {
+                            *state = false;
+                            cx.notify();
+                            window.refresh();
+                        }
+                    });
+                }
+            });
             let width = grip.height.to_pixels(window.rem_size());
             let height = grip
                 .width

@@ -28,7 +28,7 @@ use super::{
     click::Shell,
     clipboard,
     find::Finder,
-    fonts::look,
+    fonts,
     frame::frame,
     graphics::{Pictures, runs},
     ink::Ink,
@@ -117,7 +117,11 @@ pub struct TerminalView {
     pub(super) title: String,
     /// The prompts an agent here took, and the rail that marks them.
     pub(super) turns: Turns,
+    pub(super) turns_dirty: bool,
+    turns_grid: (usize, usize, usize),
     pub(super) rail: Rail,
+    /// Cached font metrics for this terminal view.
+    fonts: fonts::Cache,
     /// It is the session shown.
     pub(super) front: bool,
     /// Its window is active.
@@ -136,13 +140,15 @@ pub struct TerminalView {
     /// The kitty keyboard flags, as the parser last left them.
     kitty: TermMode,
     _events: Task<()>,
-    _blink: Task<()>,
+    blink: Option<Task<()>>,
     /// Wakes the view at its animations' next frame.
     animate: Option<Task<()>>,
     /// Packs idle history once output and scrolling rest.
-    _compactor: Task<()>,
+    compactor: Option<Task<()>>,
     /// When output last came or the view last moved.
     stirred: Instant,
+    /// When idle history was last compacted.
+    compacted_at: Option<Instant>,
     /// The view's place in the history as last drawn.
     offset: usize,
     _herdr: Task<()>,
@@ -200,7 +206,10 @@ impl TerminalView {
             pasting: None,
             title: String::new(),
             turns: Turns::default(),
+            turns_dirty: false,
+            turns_grid: (0, size.1, size.0),
             rail: Rail::default(),
+            fonts: fonts::Cache::default(),
             front: true,
             active: false,
             cell: (8, 16),
@@ -212,10 +221,11 @@ impl TerminalView {
             folder: None,
             kitty: TermMode::empty(),
             _events: Self::pump(events, cx),
-            _blink: Self::blink(cx),
+            blink: None,
             animate: None,
-            _compactor: Self::compactor(cx),
+            compactor: None,
             stirred: Instant::now(),
+            compacted_at: None,
             offset: 0,
             _herdr: super::herdr::follow(cx),
             _settings: cx.observe_global::<SettingsStore>(|view, cx| {
@@ -223,6 +233,7 @@ impl TerminalView {
                     .term
                     .lock()
                     .set_options(config(SettingsStore::get(cx)));
+                view.turns_dirty = true;
                 view.search(false, cx);
                 cx.notify();
             }),
@@ -242,80 +253,6 @@ impl TerminalView {
     pub fn ended(&self) -> Option<i32> {
         self.ended
     }
-
-    /// Whether it is the session shown: one shown in an active window posts no notification.
-    pub fn set_front(&mut self, front: bool, window: &mut Window) {
-        if front && !self.front {
-            // A hidden session's animations paused; their gaps start afresh.
-            self.pty.graphics().resume();
-        } else if !front {
-            paint::drop_pictures(self.pictures.release(), window);
-            // Shown again, the cursor starts where it stands.
-            (self.glide, self.target) = (None, None);
-        }
-        self.front = front;
-    }
-
-    fn pump(mut events: Events, cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |view, cx| {
-            while let Some(first) = events.next().await {
-                let mut batch = vec![first];
-                while let Ok(more) = events.try_recv() {
-                    batch.push(more);
-                }
-                if view.update(cx, |view, cx| view.handle(batch, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-    }
-
-    /// Fits the grid to `columns` by `lines`; true when the size changed.
-    pub(super) fn fit(&mut self, columns: usize, lines: usize, cx: &mut Context<Self>) -> bool {
-        let fitted = fit(columns, lines, self.cell);
-        let size = (usize::from(fitted.num_cols), usize::from(fitted.num_lines));
-        if size == self.size {
-            return false;
-        }
-        self.size = size;
-        self.pty.resize(size, self.cell);
-        self.poked = std::time::Instant::now();
-        log::debug!("terminal {}: {} by {}", self.pty.pid, size.0, size.1);
-        self.search(false, cx);
-        true
-    }
-
-    /// Tells a program that asked, by mode 1004, when the terminal gains or loses focus.
-    fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active = window.is_window_active();
-        if self.focus.is_focused(window) {
-            self.menu.forget();
-        }
-        // Its release may land in another app.
-        if !self.active {
-            self.end_selection(cx);
-        }
-        let focused = self.focus.is_focused(window) && window.is_window_active();
-        if focused != self.focused {
-            self.focused = focused;
-            let asked = self.pty.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
-            log::debug!(
-                "terminal {}: focus {}{}",
-                self.pty.pid,
-                if focused { "in" } else { "out" },
-                if asked { ", reported" } else { "" }
-            );
-            if asked {
-                self.poked = std::time::Instant::now();
-                self.pty.write(if focused {
-                    &b"\x1b[I"[..]
-                } else {
-                    &b"\x1b[O"[..]
-                });
-            }
-        }
-        cx.notify();
-    }
 }
 
 impl Render for TerminalView {
@@ -323,34 +260,49 @@ impl Render for TerminalView {
         let settings = SettingsStore::get(cx).clone();
         let theme = themes::active(&settings, window.appearance(), cx);
         let mut term = self.pty.term.lock();
-        self.turns.follow(&mut term, std::time::Instant::now());
+        let grid = (term.history_size(), term.screen_lines(), term.columns());
+        let now = Instant::now();
+        if self.turns_dirty || grid != self.turns_grid || self.turns.needs_poll(now) {
+            self.turns.follow(&mut term, now);
+            self.turns_dirty = false;
+            self.turns_grid = grid;
+        }
+        let offset = term.grid().display_offset();
         let ink = Ink::new(&theme, term.colors());
         let lit = self.finder.as_ref().map_or_else(Vec::new, |finder| {
             finder.lit(&term, cx.theme().colors.warning)
         });
-        let link = self
-            .pointer
-            .hover
-            .and_then(|_| self.pointer.hovered(window.mouse_position(), self.size))
-            .and_then(|(column, row)| {
-                super::links::hit_at(
-                    &term,
-                    alacritty_terminal::index::Point::new(
-                        alacritty_terminal::index::Line(
-                            row as i32 - term.grid().display_offset() as i32,
-                        ),
-                        alacritty_terminal::index::Column(column),
-                    ),
-                )
-            });
-        let shown = frame(&term, &ink, &lit, link.as_ref());
+        if let Some(position) = self.pointer.hover {
+            let layout = (self.pointer.origin, self.pointer.cell, self.size);
+            if self.pointer.hovered_link_stale
+                || offset != self.offset
+                || self.pointer.hover_layout != layout
+            {
+                self.pointer.hovered_link =
+                    self.pointer
+                        .hovered(position, self.size)
+                        .and_then(|(column, row)| {
+                            super::links::hit_at(
+                                &term,
+                                alacritty_terminal::index::Point::new(
+                                    alacritty_terminal::index::Line(row as i32 - offset as i32),
+                                    alacritty_terminal::index::Column(column),
+                                ),
+                            )
+                        });
+                self.pointer.hovered_link_stale = false;
+                self.pointer.hover_layout = layout;
+            }
+        }
+        let shown = frame(&term, &ink, &lit, self.pointer.hovered_link.as_ref());
         let mut graphics = self.pty.graphics();
         // Only a drawn session ticks; a hidden one pauses.
-        let next = graphics.tick(Instant::now());
+        let next = graphics.tick(now);
+        let virtual_runs = graphics.has_virtual().then(|| runs(&term));
         let (pictures, stale) = self.pictures.shown(
             &graphics,
-            &runs(&term),
-            term.grid().display_offset(),
+            virtual_runs.as_deref().unwrap_or(&[]),
+            offset,
             (term.columns(), term.screen_lines()),
         );
         drop(graphics);
@@ -362,17 +314,17 @@ impl Render for TerminalView {
         });
         let blinks = term.cursor_style().blinking;
         let span = Span::of(&term);
-        let offset = term.grid().display_offset();
         drop(term);
         if offset != self.offset {
             self.offset = offset;
-            self.stirred = Instant::now();
+            self.stir(cx);
         }
         let focused = self.focus.is_focused(window) && window.is_window_active();
         self.blinking = focused && blinks;
         if !self.blinking {
             self.shown = true;
         }
+        self.sync_blink(cx);
         let cursor = shown
             .cursor
             .clone()
@@ -396,7 +348,10 @@ impl Render for TerminalView {
             .on_action(cx.listener(|view, _: &Paste, _, cx| view.paste(cx)))
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| view.select_all(cx)))
             .on_action(cx.listener(|view, _: &Find, window, cx| view.find(window, cx)))
-            .on_action(cx.listener(|view, _: &Clear, _, cx| view.clear(cx)))
+            .on_action(cx.listener(|view, _: &Clear, _, cx| {
+                view.turns_dirty = true;
+                view.clear(cx);
+            }))
             .on_action(cx.listener(|view, _: &ResetModes, _, cx| view.reset_modes(cx)))
             .on_action(cx.listener(|v, _: &PreviousPrompt, _, cx| v.scroll_to_prompt(true, cx)))
             .on_action(cx.listener(|view, _: &NextPrompt, _, cx| view.scroll_to_prompt(false, cx)))
@@ -408,8 +363,38 @@ impl Render for TerminalView {
             })
             .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|view, hovered: &bool, window, cx| {
-                view.pointer.hover = hovered.then(|| window.mouse_position());
-                cx.notify();
+                if *hovered {
+                    let position = window.mouse_position();
+                    view.pointer.hover = Some(position);
+                    view.pointer.at = position;
+                    let next_link =
+                        view.pointer
+                            .hovered(position, view.size)
+                            .and_then(|(column, row)| {
+                                let term = view.pty.term.lock();
+                                let point = alacritty_terminal::index::Point::new(
+                                    alacritty_terminal::index::Line(
+                                        row as i32 - term.grid().display_offset() as i32,
+                                    ),
+                                    alacritty_terminal::index::Column(column),
+                                );
+                                super::links::hit_at(&term, point)
+                            });
+                    view.pointer.hovered_link_stale = false;
+                    view.pointer.hover_layout = (view.pointer.origin, view.pointer.cell, view.size);
+                    if view.pointer.hovered_link != next_link {
+                        view.pointer.hovered_link = next_link;
+                        cx.notify();
+                    }
+                } else {
+                    view.pointer.hover = None;
+                    view.pointer.hovered_link_stale = false;
+                    let changed = view.pointer.hovered_link.take().is_some()
+                        || std::mem::replace(&mut view.pointer.on_link, false);
+                    if changed {
+                        cx.notify();
+                    }
+                }
             }))
             .on_scroll(cx.listener(Self::wheel))
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| view.drop_paths(paths, cx)))
@@ -418,7 +403,9 @@ impl Render for TerminalView {
             )
             .size_full()
             .px(px(settings.padding_x))
-            .pl(px(settings.padding_x) + Rail::width(window, cx))
+            .when(!self.turns.list.is_empty(), |root| {
+                root.pl(px(settings.padding_x) + Rail::width(window, cx))
+            })
             .py(px(settings.padding_y))
             // The window's glass grounds the theme's background; a program's own paints over it.
             .when(ink.bg != theme.background, |root| {
@@ -430,7 +417,7 @@ impl Render for TerminalView {
                 root.on_mouse_up(button, cx.listener(Self::mouse_up))
                     .on_mouse_up_out(button, cx.listener(Self::mouse_up))
             });
-        let root = match look(&settings, zoom::size(cx), &ink, window) {
+        let root = match self.fonts.look(&settings, zoom::size(cx), &ink, window) {
             Ok(look) => {
                 // Device pixels, as kitty reports them, so images draw crisp.
                 let scale = window.scale_factor();

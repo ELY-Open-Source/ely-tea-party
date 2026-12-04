@@ -48,6 +48,11 @@ impl Shared {
     fn screen(&mut self) -> &mut Screen {
         &mut self.screens[usize::from(self.alt)]
     }
+
+    /// Whether the active screen has any virtual placement.
+    pub fn has_virtual(&self) -> bool {
+        self.screens[usize::from(self.alt)].has_virtual()
+    }
 }
 
 /// One session's kitty graphics: the shared state and a transmission.

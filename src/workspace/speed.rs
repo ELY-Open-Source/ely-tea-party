@@ -14,6 +14,14 @@ struct Aura {
     ultra: bool,
     reduced: bool,
     unit: f32,
+    scale: f32,
+}
+
+impl Aura {
+    /// Snaps a perimeter coordinate to device pixels so adjacent segments butt cleanly without overlap or gaps.
+    fn snap(&self, at: f32) -> f32 {
+        (at * self.scale).round() / self.scale
+    }
 }
 
 pub(super) fn border(kind: Kind, speed: Speed, cx: &App) -> impl IntoElement {
@@ -42,6 +50,7 @@ pub(super) fn border(kind: Kind, speed: Speed, cx: &App) -> impl IntoElement {
                 reduced,
                 ultra: kind == Kind::Gpt && speed == Speed::Ultrafast,
                 unit: f32::from(window.rem_size()) / 16.,
+                scale: window.scale_factor().max(1.),
             };
             paint(bounds, elapsed, &aura, window);
             if !reduced {
@@ -64,19 +73,16 @@ fn paint(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut Window)
     let heads = if aura.ultra { 4 } else { 2 };
     let period = if aura.ultra { 1.55 } else { 4.8 };
     let phase = (elapsed / period).fract();
-    for depth in (0..4).rev() {
-        let thickness = (1. + depth as f32 * 1.6) * aura.unit;
-        let alpha = match (depth, aura.ultra) {
-            (0, true) => 0.28,
-            (0, false) => 0.16,
-            (_, true) => 0.035,
-            (_, false) => 0.02,
-        };
+    let base = [
+        (4.5, if aura.ultra { 0.085 } else { 0.05 }),
+        (1.0, if aura.ultra { 0.29 } else { 0.17 }),
+    ];
+    for (thickness, alpha) in base {
         edge(
             bounds,
             0.,
             perimeter,
-            thickness,
+            thickness * aura.unit,
             aura.main.opacity(alpha),
             window,
         );
@@ -84,6 +90,7 @@ fn paint(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut Window)
     if aura.reduced {
         return;
     }
+    const TAIL_STEPS: usize = 12;
     for head in 0..heads {
         let front = perimeter * (phase + head as f32 / heads as f32);
         let color = if aura.ultra && head % 2 == 1 {
@@ -93,15 +100,17 @@ fn paint(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut Window)
         };
         let tail = (perimeter * if aura.ultra { 0.16 } else { 0.14 })
             .min(if aura.ultra { 440. } else { 300. } * aura.unit);
-        for step in 0..32 {
-            let strength = (1. - step as f32 / 32.).powf(1.4);
-            let length = tail / 32.;
-            let at = front - step as f32 * length;
+        let step_len = tail / TAIL_STEPS as f32;
+        for step in 0..TAIL_STEPS {
+            let strength = (1. - step as f32 / TAIL_STEPS as f32).powf(1.4);
+            let seg_start = aura.snap(front - (step + 1) as f32 * step_len);
+            let seg_end = aura.snap(front - step as f32 * step_len);
+            let length = seg_end - seg_start;
             for (width, alpha) in [(7., 0.07), (3.5, 0.24), (1.5, 0.95)] {
                 edge(
                     bounds,
-                    at,
-                    length + 0.4,
+                    seg_start,
+                    length,
                     width * aura.unit,
                     color.opacity(strength * alpha),
                     window,
@@ -110,7 +119,7 @@ fn paint(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut Window)
         }
         edge(
             bounds,
-            front,
+            aura.snap(front),
             8. * aura.unit,
             2. * aura.unit,
             aura.core.opacity(if aura.ultra { 0.95 } else { 0.65 }),
@@ -133,23 +142,27 @@ fn counterflow(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut W
         ),
     );
     let perimeter = 2. * f32::from(inner.size.width + inner.size.height);
+    const FLOW_STEPS: usize = 4;
+    let stride = 12. * aura.unit;
     for spark in 0..6 {
         let at = perimeter * ((-elapsed / 2.4).rem_euclid(1.) + spark as f32 / 6.);
-        for step in 0..8 {
-            let strength = (1. - step as f32 / 8.).powi(2);
-            let position = at + step as f32 * 6. * aura.unit;
+        for step in 0..FLOW_STEPS {
+            let strength = (1. - step as f32 / FLOW_STEPS as f32).powi(2);
+            let seg_start = aura.snap(at + step as f32 * stride);
+            let seg_end = aura.snap(at + (step + 1) as f32 * stride);
+            let length = seg_end - seg_start;
             edge(
                 inner,
-                position,
-                6.5 * aura.unit,
+                seg_start,
+                length,
                 3. * aura.unit,
                 aura.echo.opacity(strength * 0.12),
                 window,
             );
             edge(
                 inner,
-                position,
-                6.5 * aura.unit,
+                seg_start,
+                length,
                 aura.unit,
                 aura.core.opacity(strength * 0.75),
                 window,
@@ -162,25 +175,37 @@ fn corners(bounds: Bounds<Pixels>, elapsed: f32, aura: &Aura, window: &mut Windo
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
     let span = (24. * aura.unit).min(w.min(h) * 0.12);
+    const CORNER_STEPS: usize = 4;
+    let step_len = span / CORNER_STEPS as f32;
     for (index, at) in [0., w, w + h, 2. * w + h].into_iter().enumerate() {
         let pulse = 0.5 + 0.5 * (elapsed * TAU / 2.4 - index as f32 * TAU / 4.).sin();
         let color = if index % 2 == 0 { aura.main } else { aura.echo };
-        for step in 0..8 {
-            let strength = (1. - step as f32 / 8.) * (0.25 + pulse * 0.5);
-            let length = span / 8.;
-            for position in [at + step as f32 * length, at - (step + 1) as f32 * length] {
+        for step in 0..CORNER_STEPS {
+            let strength = (1. - step as f32 / CORNER_STEPS as f32) * (0.25 + pulse * 0.5);
+            let arms = [
+                (
+                    aura.snap(at + step as f32 * step_len),
+                    aura.snap(at + (step + 1) as f32 * step_len),
+                ),
+                (
+                    aura.snap(at - (step + 1) as f32 * step_len),
+                    aura.snap(at - step as f32 * step_len),
+                ),
+            ];
+            for (seg_start, seg_end) in arms {
+                let length = seg_end - seg_start;
                 edge(
                     bounds,
-                    position,
-                    length + 0.3,
+                    seg_start,
+                    length,
                     8. * aura.unit,
                     color.opacity(strength * 0.12),
                     window,
                 );
                 edge(
                     bounds,
-                    position,
-                    length + 0.3,
+                    seg_start,
+                    length,
                     2. * aura.unit,
                     color.opacity(strength),
                     window,

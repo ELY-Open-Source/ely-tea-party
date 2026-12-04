@@ -1,7 +1,8 @@
 //! The background picture and its gradient, where the settings put them.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     thread::LocalKey,
@@ -9,8 +10,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, Hsla, ImageAssetLoader, IntoElement, ObjectFit, ParentElement, Pixels,
-    RenderImage, Resource, Styled, StyledImage, Window, canvas, div, img, linear_color_stop,
-    linear_gradient, px,
+    RenderImage, Resource, Styled, StyledImage, Window, WindowId, canvas, div, img,
+    linear_color_stop, linear_gradient, px,
 };
 
 use crate::settings::{BackgroundScope, PictureRepeat, Settings, color};
@@ -20,13 +21,39 @@ mod mask;
 /// The most tiles one picture draws; past it the picture draws once.
 const MAX_TILES: usize = 400;
 
+type BoundsMap = RefCell<HashMap<WindowId, Bounds<Pixels>>>;
+
 thread_local! {
-    /// The terminal body's bounds, as the last frame laid them.
-    static TERMINAL: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
-    /// The box the picture paints in, inside Ely's resize margin.
-    static GROUND: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    /// Each window's terminal body bounds, as its last frame laid them.
+    static TERMINAL: BoundsMap = RefCell::new(HashMap::new());
+    /// Each window's box that the picture paints in, inside Ely's resize margin.
+    static GROUND: BoundsMap = RefCell::new(HashMap::new());
     /// The picture whose failure was logged last, so each frame does not log it again.
     static FAILED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn record_bounds(slot: &'static LocalKey<BoundsMap>, id: WindowId, bounds: Bounds<Pixels>) -> bool {
+    slot.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.get(&id) == Some(&bounds) {
+            return false;
+        }
+        map.insert(id, bounds);
+        true
+    })
+}
+
+fn get_bounds(slot: &'static LocalKey<BoundsMap>, id: WindowId) -> Option<Bounds<Pixels>> {
+    slot.with(|map| map.borrow().get(&id).copied())
+}
+
+fn prune_bounds(slot: &'static LocalKey<BoundsMap>, live: &HashSet<WindowId>) {
+    slot.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() > live.len() {
+            map.retain(|id, _| live.contains(id));
+        }
+    });
 }
 
 /// The picture's bounds inside `ground`: the terminal body, or all of it, the title bar too.
@@ -43,12 +70,17 @@ pub(super) fn ruler() -> impl IntoElement {
     measure(&TERMINAL)
 }
 
-/// A canvas that records its box into `slot`, drawing again when it moves.
-fn measure(slot: &'static LocalKey<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+/// A canvas that records its box into `slot` for its window, drawing again when it moves.
+fn measure(slot: &'static LocalKey<BoundsMap>) -> impl IntoElement {
     canvas(
-        move |bounds, window, _: &mut App| {
-            if slot.get() != Some(bounds) {
-                slot.set(Some(bounds));
+        move |bounds, window, cx: &mut App| {
+            let id = window.window_handle().window_id();
+            if record_bounds(slot, id, bounds) {
+                if slot.with(|map| map.borrow().len() > cx.windows().len()) {
+                    let live: HashSet<WindowId> =
+                        cx.windows().into_iter().map(|w| w.window_id()).collect();
+                    prune_bounds(slot, &live);
+                }
                 window.request_animation_frame();
             }
         },
@@ -79,7 +111,8 @@ pub(super) fn paint(
             .child(div().absolute().inset_0().bg(base))
             .child(measure(&GROUND))
     };
-    let (Some(body), Some(within)) = (TERMINAL.get(), GROUND.get()) else {
+    let id = window.window_handle().window_id();
+    let (Some(body), Some(within)) = (get_bounds(&TERMINAL, id), get_bounds(&GROUND, id)) else {
         return Some(ground().into_any_element());
     };
     let bounds = box_of(settings.background_scope, body, within);
@@ -118,7 +151,7 @@ pub(super) fn paint(
         .h(bounds.size.height);
     // A repeated picture's tiles would cut the fade, so only one drawn once is masked.
     let picture = if masks(settings) {
-        mask::masked(&image, settings, place, drawn, container, window)
+        mask::masked(&image, settings, place, drawn, container, window, cx)
     } else {
         image
     };
@@ -315,5 +348,26 @@ mod tests {
             (1200.0, 100.0),
         );
         assert_eq!(row, vec![(0.0, 0.0)], "one axis past the cap draws once");
+    }
+
+    #[test]
+    fn two_windows_keep_independent_bounds_and_prune_closed_ones() {
+        let win_a = WindowId::from(101);
+        let win_b = WindowId::from(202);
+        let bounds_a = Bounds::new(point(px(10.0), px(20.0)), size(px(800.0), px(600.0)));
+        let bounds_b = Bounds::new(point(px(30.0), px(40.0)), size(px(1200.0), px(900.0)));
+
+        assert!(record_bounds(&TERMINAL, win_a, bounds_a));
+        assert!(record_bounds(&TERMINAL, win_b, bounds_b));
+        // Recording identical bounds for either window does not churn or clobber the other.
+        assert!(!record_bounds(&TERMINAL, win_a, bounds_a));
+        assert!(!record_bounds(&TERMINAL, win_b, bounds_b));
+        assert_eq!(get_bounds(&TERMINAL, win_a), Some(bounds_a));
+        assert_eq!(get_bounds(&TERMINAL, win_b), Some(bounds_b));
+
+        let live: HashSet<WindowId> = [win_b].into_iter().collect();
+        prune_bounds(&TERMINAL, &live);
+        assert_eq!(get_bounds(&TERMINAL, win_a), None);
+        assert_eq!(get_bounds(&TERMINAL, win_b), Some(bounds_b));
     }
 }

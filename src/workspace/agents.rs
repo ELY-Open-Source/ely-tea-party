@@ -26,15 +26,21 @@ pub(super) fn watch(window: &mut Window, cx: &mut Context<Workspace>) -> [Task<(
             }
         }
     });
-    // Characters move whether or not the window is active, unless the system asks for less motion.
+    // Characters move whether or not the window is active, unless reduced motion or sprites are hidden.
     let frames = cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(FRAME).await;
             let moved = this.update(cx, |this, cx| {
-                if this.sessions.iter().any(|session| session.agent.is_some())
-                    && !cx.reduce_motion()
-                {
-                    cx.notify();
+                if !cx.reduce_motion() {
+                    let settings = crate::settings::SettingsStore::get(cx);
+                    let sprites_visible = this.party
+                        || (settings.show_sessions
+                            && settings.sidebar_style == crate::settings::SidebarStyle::Characters);
+                    if sprites_visible
+                        && this.sessions.iter().any(|session| session.agent.is_some())
+                    {
+                        cx.notify();
+                    }
                 }
             });
             if moved.is_err() {
@@ -114,7 +120,8 @@ impl Workspace {
         let mut shown = false;
         for session in &mut self.sessions {
             let view = session.main().terminal.read(cx);
-            let held = foreground(view.pid(), view.foreground());
+            let fg = view.foreground();
+            let held = foreground(view.pid(), fg);
             let had = session
                 .agent
                 .as_ref()
@@ -130,27 +137,24 @@ impl Workspace {
                 );
             }
             if let Some(agent) = session.agent.as_mut() {
-                let pid = view.foreground();
-                if agent.instance_pid.is_some() && pid.is_some() && agent.instance_pid != pid {
+                if agent.instance_pid.is_some() && fg.is_some() && agent.instance_pid != fg {
                     agent.instance = uuid::Uuid::new_v4();
                     log::info!("messages: session {} agent process changed", session.id);
                 }
-                agent.instance_pid = pid;
+                agent.instance_pid = fg;
             }
             // Hooks name their program; an unhooked Antigravity is known by its command.
             if let Some(agent) = session.agent.as_mut()
                 && agent.kind == crate::agents::Kind::Gemini
                 && agent.program.is_none()
-                && view
-                    .foreground()
-                    .is_some_and(crate::agents::detect::antigravity)
+                && fg.is_some_and(crate::agents::detect::antigravity)
             {
                 agent.program = Some("agy".into());
             }
             if let Some(agent) = session.agent.as_mut()
                 && agent.kind == crate::agents::Kind::Gpt
             {
-                if let Some(pid) = view.foreground() {
+                if let Some(pid) = fg {
                     agent.startup_speed(pid, &session.panes[0].folder);
                 }
                 if agent.speed == crate::agents::speed::Speed::Unknown
@@ -182,15 +186,14 @@ impl Workspace {
                 let view = drawer.terminal.read(cx);
                 let held = foreground(view.pid(), view.foreground());
                 follow(&mut drawer.agent, held, view.drew(), now);
-            }
-            if let Some(drawer) = session.drawer.as_mut()
-                && drawer.check(cx)
-            {
-                log::debug!(
-                    "agents: session {}'s drawer busy: {}",
-                    session.id,
-                    drawer.busy
-                );
+                let busy = held != Foreground::Shell;
+                if std::mem::replace(&mut drawer.busy, busy) != busy {
+                    log::debug!(
+                        "agents: session {}'s drawer busy: {}",
+                        session.id,
+                        drawer.busy
+                    );
+                }
             }
             shown |= session.agent.is_some() || session.drawer.is_some();
         }

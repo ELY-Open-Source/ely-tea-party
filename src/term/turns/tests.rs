@@ -180,3 +180,22 @@ fn a_prompt_row_opens_with_the_prompt_after_a_mark_and_placeholders() {
     assert!(!leads("the reply quotes fix the build", "fix the build"));
     assert!(!leads("好的，fix the build", "fix the build"));
 }
+
+#[test]
+fn needs_poll_is_false_once_located_and_true_when_seek_or_sweep_is_due() {
+    let (mut term, mut parser) = term(4, 100);
+    let mut turns = Turns::default();
+    let now = Instant::now();
+    assert!(!turns.needs_poll(now));
+    turns.prompted("hello".into());
+    assert!(turns.needs_poll(now));
+    turns.follow(&mut term, now);
+    assert!(!turns.needs_poll(now));
+    assert!(turns.needs_poll(now + SEEK_EVERY));
+    parser.advance(&mut term, b"> hello\r\n");
+    turns.follow(&mut term, now + SEEK_EVERY);
+    assert_eq!(places(&turns), [Place::At(0)]);
+    assert!(!turns.needs_poll(now + SEEK_EVERY * 10));
+    turns.restore(vec![("earlier".into(), None)], now + SEEK_EVERY * 10);
+    assert!(turns.needs_poll(now + SEEK_EVERY * 10));
+}

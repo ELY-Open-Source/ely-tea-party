@@ -1,19 +1,51 @@
 //! The picture's mask: its alpha in the picture's straight BGRA bytes.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use gpui::{ImageId, RenderImage, Window};
+use gpui::{AnyWindowHandle, App, DevicePixels, ImageId, RenderImage, Size, Window, WindowId};
 use image::{Frame, RgbaImage, imageops};
 
 use crate::settings::{Mask, Settings};
 
 thread_local! {
-    /// The last masked picture and what made it, so a frame like the last does not mask again.
-    static KEPT: RefCell<Option<(Key, Arc<RenderImage>)>> = const { RefCell::new(None) };
+    /// Each window's cached masked picture and background worker state.
+    static KEPT: RefCell<HashMap<WindowId, Entry>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Default)]
+struct Entry {
+    /// The last finished masked picture and the key that produced it.
+    ready: Option<(Key, Arc<RenderImage>)>,
+    /// The key and generation currently computing on the background thread.
+    in_flight: Option<(Key, u64)>,
+    /// Whether a background worker loop is currently active for this window.
+    worker_running: bool,
+    /// The newest request waiting behind an in-flight worker (coalesces rapid resizes).
+    queued: Option<Job>,
+    /// Monotonically increasing generation counter per window.
+    generation: u64,
+    /// Minimum generation allowed to commit into `ready` (bumped by `forget`).
+    min_generation: u64,
+}
+
+struct Job {
+    key: Key,
+    generation: u64,
+    image: Arc<RenderImage>,
+    mask: Mask,
+    mask_box: ((f32, f32), (f32, f32)),
+    place: (f32, f32),
+    drawn: (f32, f32),
+    container: (f32, f32),
+    scale: f32,
 }
 
 /// What makes a masked copy: the picture, the mask's settings, and every length that places it.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Key {
     image: ImageId,
     angle: u32,
@@ -85,7 +117,174 @@ fn fade(
     Arc::new(RenderImage::new(vec![frame]))
 }
 
-/// The masked picture for this frame, the kept one while nothing that makes it changed.
+/// Schedules a background mask job for `id` when needed, returning the picture to draw now and any job to launch.
+fn request_mask(
+    id: WindowId,
+    key: Key,
+    fallback: &Arc<RenderImage>,
+    make_job: impl FnOnce(Key, u64) -> Job,
+) -> (Arc<RenderImage>, Option<Job>) {
+    KEPT.with(|kept| {
+        let mut map = kept.borrow_mut();
+        let entry = map.entry(id).or_default();
+        if let Some((held, picture)) = &entry.ready
+            && *held == key
+        {
+            entry.queued = None;
+            return (picture.clone(), None);
+        }
+        let current = entry
+            .ready
+            .as_ref()
+            .map(|(_, picture)| picture.clone())
+            .unwrap_or_else(|| fallback.clone());
+        if entry
+            .in_flight
+            .as_ref()
+            .is_some_and(|(held, _)| *held == key)
+        {
+            entry.queued = None;
+            return (current, None);
+        }
+        if entry.queued.as_ref().is_some_and(|job| job.key == key) {
+            return (current, None);
+        }
+        entry.generation += 1;
+        let generation = entry.generation;
+        let job = make_job(key.clone(), generation);
+        if entry.worker_running {
+            entry.queued = Some(job);
+            (current, None)
+        } else {
+            entry.worker_running = true;
+            entry.in_flight = Some((key, generation));
+            (current, Some(job))
+        }
+    })
+}
+
+/// Commits a finished background mask job for `id`, returning `(stale_to_drop, accepted, next_job)`.
+fn complete_job(
+    id: WindowId,
+    key: Key,
+    generation: u64,
+    picture: Arc<RenderImage>,
+) -> (Option<Arc<RenderImage>>, bool, Option<Job>) {
+    KEPT.with(|kept| {
+        let mut map = kept.borrow_mut();
+        let Some(entry) = map.get_mut(&id) else {
+            return (None, false, None);
+        };
+        let accepted = generation >= entry.min_generation;
+        let stale = if accepted {
+            entry.ready.replace((key, picture)).map(|(_, old)| old)
+        } else {
+            None
+        };
+        if let Some(next) = entry.queued.take() {
+            entry.in_flight = Some((next.key.clone(), next.generation));
+            return (stale, accepted, Some(next));
+        }
+        entry.in_flight = None;
+        entry.worker_running = false;
+        if entry.ready.is_none() {
+            map.remove(&id);
+        }
+        (stale, accepted, None)
+    })
+}
+
+/// Invalidates and removes `id`'s cached mask, returning any texture that needs `window.drop_image`.
+fn forget_window(id: WindowId) -> Option<Arc<RenderImage>> {
+    KEPT.with(|kept| {
+        let mut map = kept.borrow_mut();
+        let entry = map.get_mut(&id)?;
+        let stale = entry.ready.take().map(|(_, old)| old);
+        entry.in_flight = None;
+        entry.queued = None;
+        entry.generation += 1;
+        entry.min_generation = entry.generation;
+        if !entry.worker_running {
+            map.remove(&id);
+        }
+        stale
+    })
+}
+
+fn prune_windows(live: &HashSet<WindowId>) {
+    KEPT.with(|kept| {
+        let mut map = kept.borrow_mut();
+        if map.len() > live.len() {
+            map.retain(|id, _| live.contains(id));
+        }
+    });
+}
+
+fn finish_job(
+    id: WindowId,
+    key: Key,
+    generation: u64,
+    picture: Arc<RenderImage>,
+    size: Size<DevicePixels>,
+    container: (f32, f32),
+    window: &mut Window,
+) -> Option<Job> {
+    let (stale, accepted, next) = complete_job(id, key, generation, picture);
+    if let Some(stale) = stale
+        && let Err(error) = window.drop_image(stale)
+    {
+        log::error!("background: a masked picture's texture did not drop: {error:#}");
+    }
+    if accepted {
+        log::debug!("background: masked {size:?} for a box of {container:?}");
+        window.request_animation_frame();
+    }
+    next
+}
+
+fn spawn_worker(handle: AnyWindowHandle, mut job: Job, cx: &mut App) {
+    let id = handle.window_id();
+    cx.spawn(async move |cx| {
+        loop {
+            let key = job.key.clone();
+            let generation = job.generation;
+            let container = job.container;
+            let size = job.image.size(0);
+            let picture = cx
+                .background_executor()
+                .spawn(async move {
+                    fade(
+                        &job.image,
+                        &job.mask,
+                        job.mask_box,
+                        job.place,
+                        job.drawn,
+                        job.scale,
+                    )
+                })
+                .await;
+            let next = cx.update(|cx| {
+                let updated = handle.update(cx, |_, window, _| {
+                    finish_job(id, key, generation, picture, size, container, window)
+                });
+                match updated {
+                    Ok(next) => next,
+                    Err(_) => {
+                        KEPT.with(|kept| kept.borrow_mut().remove(&id));
+                        None
+                    }
+                }
+            });
+            match next {
+                Some(queued) => job = queued,
+                None => break,
+            }
+        }
+    })
+    .detach();
+}
+
+/// The masked picture for this frame, computing new masks off the UI thread while reusing the previous image.
 pub(super) fn masked(
     image: &Arc<RenderImage>,
     settings: &Settings,
@@ -93,7 +292,14 @@ pub(super) fn masked(
     drawn: (f32, f32),
     container: (f32, f32),
     window: &mut Window,
+    cx: &mut App,
 ) -> Arc<RenderImage> {
+    let handle = window.window_handle();
+    let id = handle.window_id();
+    if KEPT.with(|kept| kept.borrow().len() > cx.windows().len()) {
+        let live: HashSet<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+        prune_windows(&live);
+    }
     let mask_box = mask_box(settings, container);
     let (origin, size) = mask_box;
     let scale = window.scale_factor();
@@ -116,28 +322,31 @@ pub(super) fn masked(
         ]
         .map(f32::to_bits),
     };
-    let kept = KEPT.with(|kept| kept.borrow().clone());
-    if let Some((_, picture)) = kept.filter(|(held, _)| *held == key) {
-        return picture;
-    }
     let (angle, stops) = (
         settings.background_mask_angle,
         &settings.background_mask_stops,
     );
-    let mask = Mask::new(angle, stops, size).expect("the settings checked the mask");
-    let picture = fade(image, &mask, mask_box, place, drawn, scale);
-    log::debug!(
-        "background: masked {:?} for a box of {container:?}",
-        image.size(0)
-    );
-    forget(window);
-    KEPT.with(|kept| kept.replace(Some((key, picture.clone()))));
+    let (picture, to_spawn) = request_mask(id, key, image, |key, generation| Job {
+        key,
+        generation,
+        image: image.clone(),
+        mask: Mask::new(angle, stops, size).expect("the settings checked the mask"),
+        mask_box,
+        place,
+        drawn,
+        container,
+        scale,
+    });
+    if let Some(job) = to_spawn {
+        spawn_worker(handle, job, cx);
+    }
     picture
 }
 
-/// Drops the kept masked picture and its texture, which gpui keeps until told.
+/// Drops this window's kept masked picture and its texture, which gpui keeps until told.
 pub(super) fn forget(window: &mut Window) {
-    if let Some((_, stale)) = KEPT.with(RefCell::take)
+    let id = window.window_handle().window_id();
+    if let Some(stale) = forget_window(id)
         && let Err(error) = window.drop_image(stale)
     {
         log::error!("background: a masked picture's texture did not drop: {error:#}");
@@ -145,84 +354,4 @@ pub(super) fn forget(window: &mut Window) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A 2 by 2 picture, every pixel opaque.
-    fn picture() -> Arc<RenderImage> {
-        let mut pixels = Vec::new();
-        for _ in 0..4 {
-            pixels.extend_from_slice(&[10, 20, 30, 255]);
-        }
-        let buffer = RgbaImage::from_raw(2, 2, pixels).expect("four pixels");
-        Arc::new(RenderImage::new(vec![Frame::new(buffer)]))
-    }
-
-    fn faded(mask_box: ((f32, f32), (f32, f32))) -> Arc<RenderImage> {
-        let mask = Mask::new(90.0, "transparent, black", mask_box.1).expect("two stops");
-        fade(&picture(), &mask, mask_box, (0.0, 0.0), (2.0, 2.0), 1.0)
-    }
-
-    #[test]
-    fn a_picture_stretches_no_further_than_memory_bears() {
-        assert_eq!(fine((640, 400), (1200.0, 722.0), 2.0), (2400, 1444));
-        assert_eq!(fine((640, 400), (300.0, 200.0), 1.0), (640, 400));
-        assert_eq!(fine((8, 8), (9000.0, 10.0), 1.0), (4096, 10));
-        let strip = (1, 1_000_000);
-        assert_eq!(fine(strip, (1024.0, 768.0), 1.0), strip, "a strip stays");
-        assert_eq!(fine((8000, 8000), (9000.0, 9000.0), 1.0), (8000, 8000));
-    }
-
-    #[test]
-    fn a_picture_drawn_larger_fades_by_the_pixels_it_is_drawn_in() {
-        let dot = RgbaImage::from_raw(1, 1, vec![10, 20, 30, 255]).expect("a pixel");
-        let dot = RenderImage::new(vec![Frame::new(dot)]);
-        let mask_box = ((0.0, 0.0), (4.0, 1.0));
-        let mask = Mask::new(90.0, "transparent, black", mask_box.1).expect("two stops");
-        let faded = fade(&dot, &mask, mask_box, (0.0, 0.0), (4.0, 1.0), 1.0);
-        let bytes = faded.as_bytes(0).expect("a frame");
-        let alphas: Vec<u8> = bytes.chunks(4).map(|pixel| pixel[3]).collect();
-        assert_eq!(alphas, [32, 96, 159, 223]);
-    }
-
-    #[test]
-    fn the_mask_fades_the_pictures_alpha() {
-        let faded = faded(((0.0, 0.0), (2.0, 2.0)));
-        let bytes = faded.as_bytes(0).expect("a frame");
-        assert_eq!(bytes[3], 64, "the left is a quarter through the stops");
-        assert_eq!(bytes[7], 191, "the right is three quarters");
-        assert_eq!(bytes[..3], [10, 20, 30], "the colors stay");
-    }
-
-    #[test]
-    fn a_mask_box_leaves_the_picture_outside_it_clear() {
-        let faded = faded(((0.0, 0.0), (1.0, 2.0)));
-        let bytes = faded.as_bytes(0).expect("a frame");
-        // 90 degrees' cosine is a hair off 0, so half of 255 rounds either way.
-        assert!(
-            bytes[3].abs_diff(128) <= 1,
-            "the left pixel is halfway through the box"
-        );
-        assert_eq!(bytes[7], 0, "the right lies outside the mask box");
-        let none = self::faded(((0.0, 0.0), (0.0, 0.0)));
-        let bytes = none.as_bytes(0).expect("a frame");
-        assert_eq!([bytes[3], bytes[7]], [0, 0], "a box of no size masks all");
-    }
-
-    #[test]
-    fn a_mask_box_keeps_its_place_and_size() {
-        let settings = Settings::default();
-        let box_of = |size: &str, place: &str| {
-            let mut settings = settings.clone();
-            settings.background_mask_size = size.parse().expect("a size");
-            settings.background_mask_position = place.parse().expect("a place");
-            mask_box(&settings, (200.0, 100.0))
-        };
-        assert_eq!(box_of("cover", "center"), ((0.0, 0.0), (200.0, 100.0)));
-        assert_eq!(
-            box_of("40% 100%", "right top"),
-            ((120.0, 0.0), (80.0, 100.0))
-        );
-        assert_eq!(box_of("50% 50%", "center"), ((50.0, 25.0), (100.0, 50.0)));
-    }
-}
+mod tests;

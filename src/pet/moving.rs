@@ -4,7 +4,33 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Window};
 
-use super::{Edge, Pet};
+use super::{
+    Edge, Pet,
+    look::{Mood, mood},
+};
+use crate::{sessions::orb::Look, workspace::Workspace};
+
+/// The mood the session shown asks for, by its mark or its agent, whichever presses more; calm with none.
+pub(super) fn feeling(workspace: &Workspace, cx: &App) -> Mood {
+    shown_mood(
+        (workspace.sessions().iter())
+            .map(|session| pressing(session.looks(cx), session.agent_look())),
+        workspace.shown(),
+    )
+}
+
+/// The look of `a` and `b` whose mood presses more.
+pub(super) fn pressing(a: Option<Look>, b: Option<Look>) -> Option<Look> {
+    match (a, b) {
+        (Some(a), Some(b)) if mood(b) > mood(a) => Some(b),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The mood of the session at `shown` among the sessions' looks; calm with none.
+pub(super) fn shown_mood(mut looks: impl Iterator<Item = Option<Look>>, shown: usize) -> Mood {
+    looks.nth(shown).flatten().map_or(Mood::Calm, mood)
+}
 
 /// How long her dive behind the edge she leaves takes.
 const DIVE: Duration = Duration::from_millis((super::look::DIVE * 1000.0) as u64);

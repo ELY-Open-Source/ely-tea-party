@@ -9,8 +9,9 @@ use ely_gpui_component::{
     typography::Caption,
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, relative, rems,
+    AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    relative, rems,
 };
 
 use crate::{
@@ -46,15 +47,19 @@ fn tone(doing: Doing, colors: &Palette) -> Hsla {
 /// The least time a round's bars measure against, so a quick round's steps keep short bars.
 const FLOOR: Duration = Duration::from_secs(5);
 
-/// What a step does, two characters at most, so its text lines up.
-fn tag(doing: Doing) -> &'static str {
-    match doing {
-        Doing::Browsing => "网页",
-        Doing::Delegating => "分身",
-        Doing::Planning => "计划",
-        Doing::Other => "工具",
-        doing => doing.verb(),
-    }
+/// What a step does, short so its text lines up.
+fn tag(doing: Doing, cx: &App) -> SharedString {
+    let key = match doing {
+        Doing::Reading => "et.activity.tag.read",
+        Doing::Searching => "et.activity.tag.search",
+        Doing::Browsing => "et.activity.tag.browse",
+        Doing::Editing => "et.activity.tag.edit",
+        Doing::Running => "et.activity.tag.run",
+        Doing::Delegating => "et.activity.tag.delegate",
+        Doing::Planning => "et.activity.tag.plan",
+        Doing::Other => "et.activity.tag.other",
+    };
+    text(cx, key, &[])
 }
 
 /// `took` short: `0.4s`, `12s`, then as rows count time.
@@ -69,7 +74,10 @@ fn short(took: Duration) -> String {
 /// The shown session's rounds, newest first: the newest open, the others closed to a summary, a press on the chevron flipping one.
 pub(super) fn activity(session: Option<&Session>, cx: &mut Context<Workspace>) -> AnyElement {
     let Some(session) = session else {
-        return Caption::new("No session.").px_1().pt_2().into_any_element();
+        return Caption::new(text(cx, "et.activity.no_session", &[]))
+            .px_1()
+            .pt_2()
+            .into_any_element();
     };
     let drawer = session
         .drawer
@@ -77,8 +85,8 @@ pub(super) fn activity(session: Option<&Session>, cx: &mut Context<Workspace>) -
         .filter(|drawer| !drawer.log.entries.is_empty());
     if session.log.entries.is_empty() && drawer.is_none() {
         let hint = match session.agent {
-            Some(_) => "Nothing yet: steps show once the agent's hooks report.",
-            None => "No agent runs in this session.",
+            Some(_) => text(cx, "et.activity.waiting", &[]),
+            None => text(cx, "et.activity.no_agent", &[]),
         };
         return Caption::new(hint).px_1().pt_2().into_any_element();
     }
@@ -162,10 +170,10 @@ fn card(
         None => None,
     };
     let (mark, mark_color) = match standing {
-        Standing::Done => ("✓", colors.success),
-        Standing::Failed => ("✗ 出错", colors.danger),
-        Standing::Running => ("进行中", colors.info),
-        Standing::Unended => ("未结束", colors.fg_subtle),
+        Standing::Done => (text(cx, "et.activity.done", &[]), colors.success),
+        Standing::Failed => (text(cx, "et.activity.failed", &[]), colors.danger),
+        Standing::Running => (text(cx, "et.activity.running", &[]), colors.info),
+        Standing::Unended => (text(cx, "et.activity.unended", &[]), colors.fg_subtle),
     };
     let when = [Some(agents::updated(started, now)), took.map(short)]
         .into_iter()
@@ -174,8 +182,8 @@ fn card(
         .join(" · ");
     let prompt = match round.prompt {
         Some(Some(prompt)) => sessions::one_line(prompt),
-        Some(None) => "新的一轮".into(),
-        None => "开始之前".into(),
+        Some(None) => text(cx, "et.activity.new_round", &[]).to_string(),
+        None => text(cx, "et.activity.before_start", &[]).to_string(),
     };
     let chevron = if open {
         IconName::ChevronDown
@@ -237,10 +245,14 @@ fn card(
                 round
                     .steps
                     .iter()
-                    .map(|entry| step(entry, (standing, longest), now, colors)),
+                    .map(|entry| step(entry, (standing, longest), now, colors, cx)),
             )
             .children(round.end.and_then(|(_, _, said)| said).map(|said| {
-                line(("结论", colors.success), colors.fg_muted).child(
+                line(
+                    (text(cx, "et.activity.reply", &[]), colors.success),
+                    colors.fg_muted,
+                )
+                .child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -248,7 +260,7 @@ fn card(
                         .child(said.to_string()),
                 )
             })),
-        false => summary(round, colors),
+        false => summary(round, colors, cx),
     };
     div()
         .flex()
@@ -266,14 +278,14 @@ fn card(
 }
 
 /// A row that leads with `verb` in its color, its text in `color`.
-fn line((verb, tone): (&str, Hsla), color: Hsla) -> Div {
+fn line((verb, tone): (SharedString, Hsla), color: Hsla) -> Div {
     div().flex().items_start().gap_2().text_color(color).child(
         div()
-            .w_7()
+            .w(rems(2.75))
             .flex_none()
             .font_weight(FontWeight::MEDIUM)
             .text_color(tone)
-            .child(verb.to_string()),
+            .child(verb),
     )
 }
 
@@ -283,6 +295,7 @@ fn step(
     (standing, longest): (Standing, Duration),
     now: Instant,
     colors: &Palette,
+    cx: &App,
 ) -> Div {
     match &entry.step {
         Step::Tool {
@@ -304,7 +317,7 @@ fn step(
                 (None, _) => (String::new(), colors.fg_subtle, colors.fg_subtle),
             };
             let share = ran.map_or(0.0, |ran| share(ran, longest));
-            line((tag(*doing), tone(*doing, colors)), colors.fg)
+            line((tag(*doing, cx), tone(*doing, colors)), colors.fg)
                 .child(div().flex_1().min_w_0().truncate().child(what))
                 .child(bar(share, fill, colors))
                 .child(
@@ -317,12 +330,19 @@ fn step(
                         .child(time),
                 )
         }
-        Step::Asked(asked) => line(("问你", colors.warning), colors.fg).child(
+        Step::Asked(asked) => line(
+            (text(cx, "et.activity.ask", &[]), colors.warning),
+            colors.fg,
+        )
+        .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(sessions::one_line(asked.as_deref().unwrap_or("需要你回复"))),
+                .child(match asked.as_deref() {
+                    Some(asked) => sessions::one_line(asked),
+                    None => text(cx, "et.activity.needs_reply", &[]).to_string(),
+                }),
         ),
         Step::Prompt(_) | Step::Ended { .. } => div(),
     }
@@ -371,8 +391,8 @@ fn bar(share: f32, fill: Hsla, colors: &Palette) -> Div {
 }
 
 /// A closed round's steps counted by kind, each in its color, and its failures.
-fn summary(round: &Round, colors: &Palette) -> Div {
-    let mut counts: Vec<(&str, Hsla, usize)> = Vec::new();
+fn summary(round: &Round, colors: &Palette, cx: &App) -> Div {
+    let mut counts: Vec<(SharedString, Hsla, usize)> = Vec::new();
     let mut failed = 0;
     for entry in &round.steps {
         let (verb, color) = match &entry.step {
@@ -380,9 +400,9 @@ fn summary(round: &Round, colors: &Palette) -> Div {
                 doing, failed: f, ..
             } => {
                 failed += usize::from(*f);
-                (tag(*doing), tone(*doing, colors))
+                (tag(*doing, cx), tone(*doing, colors))
             }
-            Step::Asked(_) => ("问你", colors.warning),
+            Step::Asked(_) => (text(cx, "et.activity.ask", &[]), colors.warning),
             _ => continue,
         };
         match counts.iter_mut().find(|(seen, ..)| *seen == verb) {
@@ -390,7 +410,13 @@ fn summary(round: &Round, colors: &Palette) -> Div {
             None => counts.push((verb, color, 1)),
         }
     }
-    let failed = (failed > 0).then_some(("失败", colors.danger, failed));
+    let failed = (failed > 0).then(|| {
+        (
+            text(cx, "et.activity.step_failed", &[]),
+            colors.danger,
+            failed,
+        )
+    });
     div().flex().flex_wrap().gap_x_2().children(
         counts
             .into_iter()

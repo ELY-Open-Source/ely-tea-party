@@ -6,26 +6,134 @@ use super::*;
 const IDLE: Duration = Duration::from_secs(2);
 
 impl TerminalView {
-    /// Packs idle history every two seconds output and scrolling rest.
-    pub(super) fn compactor(cx: &mut Context<Self>) -> Task<()> {
+    /// Whether it is the session shown: one shown in an active window posts no notification.
+    pub fn set_front(&mut self, front: bool, window: &mut Window) {
+        if front && !self.front {
+            // A hidden session's animations paused; their gaps start afresh.
+            self.pty.graphics().resume();
+        } else if !front {
+            paint::drop_pictures(self.pictures.release(), window);
+            // Shown again, the cursor starts where it stands.
+            (self.glide, self.target) = (None, None);
+            self.blink = None;
+            self.shown = true;
+        }
+        self.front = front;
+    }
+
+    pub(super) fn pump(mut events: Events, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor().timer(IDLE).await;
-                let alive = view.update(cx, |view, _| {
-                    if view.stirred.elapsed() < IDLE {
-                        return;
-                    }
-                    let changed = view.pty.term.lock().compact();
-                    if changed > 0 {
-                        log::debug!(
-                            "terminal {}: {changed} idle history rows packed",
-                            view.pty.pid
-                        );
-                    }
-                });
-                if alive.is_err() {
+            while let Some(first) = events.next().await {
+                let mut batch = vec![first];
+                while let Ok(more) = events.try_recv() {
+                    batch.push(more);
+                }
+                if view.update(cx, |view, cx| view.handle(batch, cx)).is_err() {
                     break;
                 }
+            }
+        })
+    }
+
+    /// Fits the grid to `columns` by `lines`; true when the size changed.
+    pub(in crate::term) fn fit(
+        &mut self,
+        columns: usize,
+        lines: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let fitted = fit(columns, lines, self.cell);
+        let size = (usize::from(fitted.num_cols), usize::from(fitted.num_lines));
+        if size == self.size {
+            return false;
+        }
+        self.size = size;
+        self.turns_dirty = true;
+        self.pty.resize(size, self.cell);
+        self.poked = std::time::Instant::now();
+        log::debug!("terminal {}: {} by {}", self.pty.pid, size.0, size.1);
+        self.search(false, cx);
+        true
+    }
+
+    /// Tells a program that asked, by mode 1004, when the terminal gains or loses focus.
+    pub(super) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = window.is_window_active();
+        if self.focus.is_focused(window) {
+            self.menu.forget();
+        }
+        // Its release may land in another app.
+        if !self.active {
+            self.end_selection(cx);
+        }
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        if !focused {
+            self.blinking = false;
+            self.shown = true;
+            self.blink = None;
+        }
+        if focused != self.focused {
+            self.focused = focused;
+            let asked = self.pty.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
+            log::debug!(
+                "terminal {}: focus {}{}",
+                self.pty.pid,
+                if focused { "in" } else { "out" },
+                if asked { ", reported" } else { "" }
+            );
+            if asked {
+                self.poked = std::time::Instant::now();
+                self.pty.write(if focused {
+                    &b"\x1b[I"[..]
+                } else {
+                    &b"\x1b[O"[..]
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Marks output or scrolling activity and schedules a one-shot idle compaction.
+    pub(super) fn stir(&mut self, cx: &mut Context<Self>) {
+        self.stirred = Instant::now();
+        if self.compactor.is_none() {
+            self.compactor = Some(Self::compactor(cx));
+        }
+    }
+
+    /// Packs idle history once output and scrolling rest for `IDLE`.
+    fn compactor(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |view, cx| {
+            let mut delay = IDLE;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = view
+                    .update(cx, |view, _| {
+                        if view.compacted_at.is_some_and(|at| at >= view.stirred) {
+                            view.compactor = None;
+                            return None;
+                        }
+                        let elapsed = view.stirred.elapsed();
+                        if elapsed < IDLE {
+                            return Some(IDLE - elapsed);
+                        }
+                        let changed = view.pty.term.lock().compact();
+                        view.compacted_at = Some(Instant::now());
+                        view.compactor = None;
+                        if changed > 0 {
+                            log::debug!(
+                                "terminal {}: {changed} idle history rows packed",
+                                view.pty.pid
+                            );
+                        }
+                        None
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait) = next else {
+                    break;
+                };
+                delay = wait;
             }
         })
     }
@@ -84,13 +192,18 @@ impl TerminalView {
                 PtyEvent::Reset => {
                     self.records.reset();
                     self.title.clear();
+                    self.turns_dirty = true;
                     cx.emit(TerminalEvent::Title(String::new()));
                     self.restate(cx);
                 }
             }
         }
         if drawn {
-            self.stirred = Instant::now();
+            self.stir(cx);
+            self.turns_dirty = true;
+            if self.pointer.hover.is_some() {
+                self.pointer.hovered_link_stale = true;
+            }
             let kitty = *self.pty.term.lock().mode() & TermMode::KITTY_KEYBOARD_PROTOCOL;
             if kitty != self.kitty {
                 log::debug!("terminal {}: kitty keyboard flags {kitty:?}", self.pty.pid);
