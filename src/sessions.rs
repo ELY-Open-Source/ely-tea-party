@@ -262,13 +262,14 @@ fn item(
             let speed = agent
                 .speed_label()
                 .map_or(String::new(), |label| format!(" · {label}"));
+            let updated = agents::updated(agent.active, now);
             ListItem::new(("session", pid), folder)
                 .description(format!(
                     "{} · {} · {since}{speed}",
                     one_line(&session.called(agent)),
                     text(cx, state.label(), &[])
                 ))
-                .detail(format!("更新于 {}", agents::updated(agent.active, now)))
+                .detail(text(cx, "et.session.updated", &[("time", &updated)]))
                 // The shown session's character stands out.
                 .leading(avatar(
                     agent,

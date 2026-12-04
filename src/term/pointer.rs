@@ -23,6 +23,14 @@ use crate::settings::SettingsStore;
 #[derive(Default)]
 pub struct Pointer {
     pub(super) hover: Option<Point<Pixels>>,
+    /// The link range currently under the hovered cell.
+    pub(super) hovered_link: Option<alacritty_terminal::term::search::Match>,
+    /// Set when output or scrolling may have moved text under a stationary hover.
+    pub(super) hovered_link_stale: bool,
+    /// Layout `(origin, cell, grid size)` when `hovered_link` was last computed.
+    pub(super) hover_layout: (Point<Pixels>, Size<Pixels>, (usize, usize)),
+    /// Whether the open-link modifier was held on the last pointer/modifier event.
+    pub(super) opens: bool,
     /// The grid's top-left in the window, from the last layout.
     pub origin: Point<Pixels>,
     pub cell: Size<Pixels>,
@@ -41,7 +49,7 @@ pub struct Pointer {
     /// Wheel travel short of a line, in lines.
     rest: f32,
     /// Where the mouse last moved, in the window.
-    at: Point<Pixels>,
+    pub(super) at: Point<Pixels>,
     /// The mouse is over a link the open modifier would open.
     pub on_link: bool,
     /// Windows mouse reporting keeps fractional notches apart from local lines.
@@ -127,8 +135,7 @@ fn button(button: MouseButton) -> Option<Button> {
 }
 
 impl TerminalView {
-    /// The screen cell under a window position, clamped to the grid; its grid point; its half.
-    pub(super) fn cell_at(&self, position: Point<Pixels>) -> ((usize, usize), Cell, Side) {
+    fn screen_cell(&self, position: Point<Pixels>) -> ((usize, usize), Side) {
         let Pointer { origin, cell, .. } = self.pointer;
         let x = ((position.x - origin.x) / cell.width).max(0.);
         let y = ((position.y - origin.y) / cell.height).max(0.);
@@ -139,6 +146,12 @@ impl TerminalView {
         } else {
             Side::Left
         };
+        ((column, row), side)
+    }
+
+    /// The screen cell under a window position, clamped to the grid; its grid point; its half.
+    pub(super) fn cell_at(&self, position: Point<Pixels>) -> ((usize, usize), Cell, Side) {
+        let ((column, row), side) = self.screen_cell(position);
         let offset = self.pty.term.lock().grid().display_offset() as i32;
         let point = Cell::new(Line(row as i32 - offset), Column(column));
         ((column, row), point, side)
@@ -265,36 +278,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub(super) fn mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pointer.at = event.position;
-        self.hover(&event.modifiers, cx);
-        let (cell, ..) = self.cell_at(event.position);
-        let previous = self
-            .pointer
-            .hover
-            .and_then(|position| self.pointer.hovered(position, self.size));
-        self.pointer.hover = Some(event.position);
-        if previous != self.pointer.hovered(event.position, self.size) {
-            cx.notify();
-        }
-        // The window hands a selection drag its moves, past the grid too.
-        if self.pointer.selecting && event.pressed_button == Some(MouseButton::Left) {
-            return;
-        }
-        let tracking = self.tracking(&event.modifiers);
-        if tracking != Tracking::Off && self.pointer.last != Some(cell) {
-            let held = [Button::Left, Button::Right, Button::Middle]
-                .into_iter()
-                .find(|button| self.pointer.pressed.contains(button));
-            self.report(held, Gesture::Motion, cell, &event.modifiers, tracking);
-        }
-    }
-
     /// A selection drag's move, anywhere in the window.
     pub(super) fn drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.pointer.dragged = position;
@@ -365,7 +348,7 @@ impl TerminalView {
             }
         }
         if let Some(released) = button(event.button) {
-            let (cell, ..) = self.cell_at(event.position);
+            let (cell, _) = self.screen_cell(event.position);
             self.release(released, cell, &event.modifiers);
         }
     }
@@ -373,6 +356,9 @@ impl TerminalView {
     /// Ends the mouse's gesture as releases would: a hidden terminal hears none.
     pub fn let_go(&mut self, cx: &mut Context<Self>) {
         self.pointer.hover = None;
+        self.pointer.hovered_link = None;
+        self.pointer.hovered_link_stale = false;
+        self.pointer.on_link = false;
         self.end_selection(cx);
         self.pointer.click = None;
         for held in self.pointer.pressed.clone() {
@@ -457,7 +443,7 @@ impl TerminalView {
             self.pty.pid,
             event.delta
         );
-        let (cell, ..) = self.cell_at(event.position);
+        let (cell, _) = self.screen_cell(event.position);
         let mode = *self.pty.term.lock().mode();
         if tracking != Tracking::Off {
             let turn = if steps > 0 {
@@ -478,6 +464,9 @@ impl TerminalView {
             self.pty.write(arrow.repeat(steps.unsigned_abs() as usize));
         } else {
             self.pty.term.lock().scroll_display(Scroll::Delta(steps));
+            if self.pointer.hover.is_some() {
+                self.pointer.hovered_link_stale = true;
+            }
             // A selection drag runs on under the scrolled view.
             if self.pointer.selecting {
                 self.extend();

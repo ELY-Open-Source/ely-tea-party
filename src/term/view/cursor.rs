@@ -39,17 +39,32 @@ impl TerminalView {
         self.target = target;
     }
 
-    pub(super) fn blink(cx: &mut Context<Self>) -> Task<()> {
+    /// Keeps the blink timer running only while the cursor is blinking in a shown view.
+    pub(super) fn sync_blink(&mut self, cx: &mut Context<Self>) {
+        if self.blinking && self.front {
+            if self.blink.is_none() {
+                self.blink = Some(Self::blink(cx));
+            }
+        } else {
+            self.blink = None;
+        }
+    }
+
+    fn blink(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor().timer(BLINK).await;
-                let ticked = view.update(cx, |view, cx| {
-                    if view.blinking {
+                let keep = view.update(cx, |view, cx| {
+                    if view.blinking && view.front {
                         view.shown = !view.shown;
                         cx.notify();
+                        true
+                    } else {
+                        view.blink = None;
+                        false
                     }
                 });
-                if ticked.is_err() {
+                if !matches!(keep, Ok(true)) {
                     break;
                 }
             }

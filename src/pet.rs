@@ -31,16 +31,18 @@ use gpui::{
 
 #[cfg(target_os = "macos")]
 use self::macos as platform;
+#[cfg(test)]
+use self::moving::shown_mood;
 #[cfg(windows)]
 use self::windows as platform;
 #[cfg(target_os = "linux")]
 use self::x11 as platform;
 use self::{
-    look::{Act, EASE, LOW, Mood, Pose, blend, diving, mood, pose},
+    look::{Act, EASE, LOW, Mood, Pose, blend, diving, pose},
+    moving::feeling,
     rig::Rig,
 };
 use crate::{
-    sessions::orb::Look,
     settings::{Mascot, SettingsStore},
     workspace::Workspace,
 };
@@ -282,28 +284,6 @@ fn show(main: WindowHandle<Workspace>, cx: &mut App) -> anyhow::Result<WindowHan
     Ok(pet)
 }
 
-/// The mood the session shown asks for, by its mark or its agent, whichever presses more; calm with none.
-fn feeling(workspace: &Workspace, cx: &App) -> Mood {
-    shown_mood(
-        (workspace.sessions().iter())
-            .map(|session| pressing(session.looks(cx), session.agent_look())),
-        workspace.shown(),
-    )
-}
-
-/// The look of `a` and `b` whose mood presses more.
-fn pressing(a: Option<Look>, b: Option<Look>) -> Option<Look> {
-    match (a, b) {
-        (Some(a), Some(b)) if mood(b) > mood(a) => Some(b),
-        (a, b) => a.or(b),
-    }
-}
-
-/// The mood of the session at `shown` among the sessions' looks; calm with none.
-fn shown_mood(mut looks: impl Iterator<Item = Option<Look>>, shown: usize) -> Mood {
-    looks.nth(shown).flatten().map_or(Mood::Calm, mood)
-}
-
 /// Keeps her window on `main`'s pane as it moves, comes forward and hides, and gives the edge she first stands on.
 fn glue(
     main: WindowHandle<Workspace>,
@@ -435,7 +415,8 @@ impl Render for Pet {
         // Windows' mouse leave sends gpui no exit, so there the window's own hover gates hers.
         let over = self.hovered && (cfg!(not(windows)) || window.is_window_hovered());
         let settings = SettingsStore::get(cx);
-        let low = settings.ely_low && settings.mascot == Mascot::Ely && !over;
+        let mascot = settings.mascot;
+        let low = settings.ely_low && mascot == Mascot::Ely && !over;
         if low != self.low {
             log::debug!("pet: Ely peeks {}", if low { "low" } else { "whole" });
             self.low = low;
@@ -443,17 +424,27 @@ impl Render for Pet {
         }
         let now = Instant::now();
         let pose = self.pose(now);
-        // gpui gives a hidden window no frames, so she rests while unseen.
-        window.request_animation_frame();
         // The whale girl draws over the canvas, which then paints no Ely but still holds her drag.
-        let whale = (SettingsStore::get(cx).mascot == Mascot::Whale).then(|| {
-            let walk = self.stroll.map(|stroll| stroll.drawn(self.edge));
-            whale::whale(&pose, self.quiet(now, cx), walk, now, cx)
+        let whale = (mascot == Mascot::Whale).then(|| {
+            whale::whale(
+                &pose,
+                self.quiet(now, cx),
+                self.stroll.map(|s| s.drawn(self.edge)),
+                now,
+                cx,
+            )
         });
         let ely = whale.is_none();
-        let rig = self.rig.clone();
-        let (rise, above) = (px(self.rise), px(self.rise - HEAD));
-        let this = cx.entity();
+        // gpui skips hidden windows; Whale ticks at 12fps via whale::frames, so only vsync for Ely or active transitions.
+        if !cx.reduce_motion() && (ely || self.moving.is_some() || self.eased.is_some()) {
+            window.request_animation_frame();
+        }
+        let (rise, above, rig, this) = (
+            px(self.rise),
+            px(self.rise - HEAD),
+            self.rig.clone(),
+            cx.entity(),
+        );
         let drawn = canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
@@ -469,8 +460,9 @@ impl Render for Pet {
                 let held = this.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble && event.dragging() {
-                        let scale = window.scale_factor();
-                        held.update(cx, |pet, cx| pet.slide(event.position, scale, cx));
+                        held.update(cx, |pet, cx| {
+                            pet.slide(event.position, window.scale_factor(), cx)
+                        });
                     }
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
@@ -486,7 +478,11 @@ impl Render for Pet {
             .relative()
             .child(drawn.size_full())
             .children(whale.map(|whale| div().absolute().inset_0().child(whale)))
-            .on_hover(cx.listener(|pet, hovered: &bool, _, _| pet.hovered = *hovered))
+            .on_hover(cx.listener(|pet, hovered: &bool, _, cx| {
+                if std::mem::replace(&mut pet.hovered, *hovered) != *hovered {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|pet, event: &MouseDownEvent, window, cx| {

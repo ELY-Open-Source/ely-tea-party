@@ -1,4 +1,5 @@
 pub const MESSAGES: &[(&str, &str)] = &[
+    ("et.drawer.close", "Close drawer"),
     ("et.drawer.share", "Send to Agent"),
     (
         "et.drawer.share_hint",

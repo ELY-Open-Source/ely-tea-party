@@ -130,3 +130,106 @@ fn a_reordered_cluster_keeps_its_shape() {
     let placed = places(&map, 0, &shaped, px(14.5));
     assert_eq!(placed, [px(14.5), px(29.), px(43.5)]);
 }
+
+#[test]
+fn anchors_ascii_fast_path_maps_each_byte_to_its_column() {
+    let text = "fn main() -> Result<()>";
+    let runs = [
+        run(3, gpui::red()),
+        run(7, gpui::white()),
+        run(text.len() - 10, gpui::blue()),
+    ];
+    let expected: Vec<usize> = (0..text.len()).collect();
+    assert_eq!(anchors(text, &runs), expected);
+
+    // Mixed non-ASCII and ASCII sections preserve column offsets.
+    let mixed = "中 abc";
+    let mixed_runs = [run("中 ".len(), gpui::red()), run(3, gpui::white())];
+    let map = anchors(mixed, &mixed_runs);
+    assert_eq!((map[0], map[3], map[4], map[5], map[6]), (0, 1, 2, 3, 4));
+}
+
+#[test]
+fn places_dense_vec_handles_empty_and_high_column_slices() {
+    let row = " ".repeat(100) + "hello";
+    let map = plain(&row);
+    assert!(places(&map, 100, &[], px(8.)).is_empty());
+
+    let shaped = [(0, px(0.)), (1, px(8.)), (1, px(10.)), (4, px(32.))];
+    assert_eq!(
+        places(&map, 100, &shaped, px(8.)),
+        [px(800.), px(808.), px(810.), px(832.)]
+    );
+}
+
+#[test]
+fn is_blank_detects_ascii_spaces_only() {
+    assert!(is_blank(""));
+    assert!(is_blank(" "));
+    assert!(is_blank("     "));
+    assert!(!is_blank(" a "));
+    assert!(!is_blank("\u{A0}"));
+    assert!(!is_blank("中"));
+}
+
+#[test]
+fn section_cache_hits_across_colors_and_bounds_capacity() {
+    let mut cache = SectionCache::new(2);
+    let font_id = gpui::FontId(1);
+    let size_bits = 13.0_f32.to_bits();
+    let white_runs = [TextRun {
+        len: 5,
+        font: gpui::font("JetBrains Mono"),
+        color: gpui::white(),
+        ..Default::default()
+    }];
+    let red_runs = [TextRun {
+        color: gpui::red(),
+        ..white_runs[0].clone()
+    }];
+    let bold_runs = [TextRun {
+        font: gpui::font("JetBrains Mono").bold(),
+        ..white_runs[0].clone()
+    }];
+
+    let h1 = SectionCache::<usize>::key_hash("hello", size_bits, font_id, &white_runs);
+    cache.insert_hashed(h1, "hello", size_bits, font_id, &white_runs, 42);
+
+    // Different color with identical font & length hits the same entry.
+    let h_red = SectionCache::<usize>::key_hash("hello", size_bits, font_id, &red_runs);
+    assert_eq!(
+        cache.get_hashed(h_red, "hello", size_bits, font_id, &red_runs),
+        Some(42)
+    );
+    // Different font, size, font_id, or text misses.
+    let h_bold = SectionCache::<usize>::key_hash("hello", size_bits, font_id, &bold_runs);
+    assert_eq!(
+        cache.get_hashed(h_bold, "hello", size_bits, font_id, &bold_runs),
+        None
+    );
+    let h_size = SectionCache::<usize>::key_hash("hello", 14.0_f32.to_bits(), font_id, &white_runs);
+    assert_eq!(
+        cache.get_hashed(h_size, "hello", 14.0_f32.to_bits(), font_id, &white_runs),
+        None
+    );
+    let h_id = SectionCache::<usize>::key_hash("hello", size_bits, gpui::FontId(2), &white_runs);
+    assert_eq!(
+        cache.get_hashed(h_id, "hello", size_bits, gpui::FontId(2), &white_runs),
+        None
+    );
+
+    // Inserting beyond cap clears prior entries and keeps the map bounded.
+    let h2 = SectionCache::<usize>::key_hash("world", size_bits, font_id, &white_runs);
+    cache.insert_hashed(h2, "world", size_bits, font_id, &white_runs, 7);
+    let h3 = SectionCache::<usize>::key_hash("again", size_bits, font_id, &white_runs);
+    cache.insert_hashed(h3, "again", size_bits, font_id, &white_runs, 9);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(
+        cache.get_hashed(h3, "again", size_bits, font_id, &white_runs),
+        Some(9)
+    );
+    assert_eq!(
+        cache.get_hashed(h1, "hello", size_bits, font_id, &white_runs),
+        None
+    );
+}

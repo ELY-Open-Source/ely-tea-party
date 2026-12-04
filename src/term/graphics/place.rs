@@ -353,6 +353,13 @@ impl Screen {
         self.orphans();
     }
 
+    /// Whether any virtual placement is active on this screen.
+    pub fn has_virtual(&self) -> bool {
+        self.placements
+            .iter()
+            .any(|kept| kept.kind == Kind::Virtual)
+    }
+
     /// Each grid placement's top-left cell.
     pub fn anchors(&self) -> Vec<Point> {
         let grid = self

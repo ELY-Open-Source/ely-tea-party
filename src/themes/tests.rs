@@ -205,6 +205,30 @@ fn the_chrome_wears_the_theme() {
 }
 
 #[test]
+fn non_ely_chrome_separates_surfaces_and_accent() {
+    for theme in all().iter().filter(|theme| !theme.ely) {
+        let chrome = palette(theme, 1.0);
+        assert_ne!(
+            chrome.surface, chrome.bg,
+            "{}: surface should step away from bg",
+            theme.id
+        );
+        assert_ne!(
+            chrome.overlay, chrome.surface,
+            "{}: overlay should step above surface",
+            theme.id
+        );
+        assert_ne!(
+            chrome.accent, chrome.fg,
+            "{}: accent should stand out from normal text",
+            theme.id
+        );
+        assert_eq!(chrome.accent, theme.ansi[4], "{}", theme.id);
+        assert_eq!(chrome.on_accent, theme.background, "{}", theme.id);
+    }
+}
+
+#[test]
 fn the_glass_lets_through_what_the_opacity_leaves() {
     for id in ["dracula", "ely-light"] {
         let theme = find(id).expect("a theme");

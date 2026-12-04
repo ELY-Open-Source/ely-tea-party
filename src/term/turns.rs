@@ -1,6 +1,9 @@
 //! An agent's prompts in the scrollback: the row each one shows on carries a mark, as a prompt's link, so it scrolls and trims with its text.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
@@ -147,23 +150,40 @@ impl Turns {
         }
     }
 
+    /// Whether `follow` needs to run again on a timer even without new terminal output.
+    pub fn needs_poll(&self, now: Instant) -> bool {
+        if self.list.is_empty() {
+            return false;
+        }
+        if let Some((until, swept)) = self.redrawn
+            && (now >= until
+                || self.list.iter().all(|turn| turn.marked)
+                || swept.is_none_or(|at| now.saturating_duration_since(at) >= SWEEP_EVERY))
+        {
+            return true;
+        }
+        self.sought
+            .is_none_or(|at| now.saturating_duration_since(at) >= SEEK_EVERY)
+            && self.list.iter().any(|turn| turn.place == Place::Seeking)
+    }
+
     /// Reads where each prompt's mark is now, and seeks and marks the rows of those not found.
     pub fn follow<T>(&mut self, term: &mut Term<T>, now: Instant) {
         if self.list.is_empty() {
             return;
         }
         let (top, bottom) = (term.topmost_line().0, term.bottommost_line().0);
-        let mut found = Vec::new();
+        let mut found = HashMap::new();
         for line in top..=bottom {
             let cell = &term.grid()[Line(line)][Column(0)];
             if let Some(id) = cell.hyperlink().and_then(|link| mark(link.id())) {
-                found.push((id, line));
+                found.entry(id).or_insert(line);
             }
         }
         let last = self.list.len() - 1;
         for (index, turn) in self.list.iter_mut().enumerate() {
-            turn.place = match found.iter().find(|(id, _)| *id == turn.id) {
-                Some(&(_, line)) => Place::At(line),
+            turn.place = match found.get(&turn.id) {
+                Some(&line) => Place::At(line),
                 None if turn.marked && index < last => Place::Gone,
                 None if turn.marked || last - index < SOUGHT => Place::Seeking,
                 None => Place::Lost,
@@ -274,6 +294,7 @@ impl TerminalView {
     pub fn prompted(&mut self, prompt: String, cx: &mut Context<Self>) {
         log::debug!("terminal {}: an agent took a prompt", self.pty.pid);
         self.turns.prompted(prompt);
+        self.turns_dirty = true;
         cx.notify();
     }
 
@@ -285,6 +306,7 @@ impl TerminalView {
             turns.len()
         );
         self.turns.restore(turns, Instant::now());
+        self.turns_dirty = true;
         cx.notify();
     }
 
