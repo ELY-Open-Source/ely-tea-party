@@ -1,6 +1,6 @@
 [package]
 name = "ely-tea-party"
-version = "0.3.27"
+version = "0.3.28"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
